@@ -36,7 +36,8 @@ class AscendBeamCapabilities(BeamCapabilities):
 
 
 class BeamAdapterSpec(Protocol):
-    capabilities: AscendBeamCapabilities
+    @property
+    def capabilities(self) -> AscendBeamCapabilities: ...
 
     def model_load_context(self) -> Any: ...
 

@@ -14,9 +14,9 @@ from vllm_gr.v1.beam.capabilities import BeamCapabilities, beam_capabilities
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-@pytest.fixture
-def config(monkeypatch):
-    def capabilities(config):
+@pytest.fixture  # type: ignore[misc]
+def config(monkeypatch: pytest.MonkeyPatch) -> NS:
+    def capabilities(config: NS) -> BeamCapabilities | None:
         spec = resolve_beam_adapter(config)
         return spec.capabilities if spec else None
 
@@ -34,7 +34,7 @@ def config(monkeypatch):
     )
 
 
-def test_default_preserves_uniform_decoder(config):
+def test_default_preserves_uniform_decoder(config: NS) -> None:
     del config.model_config.hf_config.gr_qwen3_5_dense
     assert resolve_beam_adapter(config) is None
     assert beam_capabilities(config) == BeamCapabilities()
@@ -44,7 +44,7 @@ def test_default_preserves_uniform_decoder(config):
     validate_gr_execution_runtime(config)
 
 
-@pytest.mark.parametrize(
+@pytest.mark.parametrize(  # type: ignore[misc]
     ("path", "value"),
     [
         ("model_config.hf_config.gr_qwen3_5_dense", False),
@@ -59,7 +59,7 @@ def test_default_preserves_uniform_decoder(config):
         ("cache_config.enable_prefix_caching", True),
     ],
 )
-def test_unsupported_config_keeps_native_checks(config, path, value):
+def test_unsupported_config_keeps_native_checks(config: NS, path: str, value: object) -> None:
     node = config
     *fields, key = path.split(".")
     for field in fields:
@@ -70,7 +70,7 @@ def test_unsupported_config_keeps_native_checks(config, path, value):
         validate_gr_execution_runtime(config)
 
 
-def test_adapter_does_not_relax_other_checks(config):
+def test_adapter_does_not_relax_other_checks(config: NS) -> None:
     validate_gr_execution_runtime(config)
     caps = beam_capabilities(config)
     assert caps.supports_hybrid_text and caps.supports_hybrid_cache and caps.manages_own_graph
@@ -83,7 +83,7 @@ def test_adapter_does_not_relax_other_checks(config):
         validate_gr_execution_runtime(config)
 
 
-def test_worker_graph_isolation_and_reset(config):
+def test_worker_graph_isolation_and_reset(config: NS) -> None:
     spec = resolve_beam_adapter(config)
     assert spec is not None
     first, second = spec.create(), spec.create()
@@ -102,7 +102,9 @@ def test_worker_graph_isolation_and_reset(config):
         first.set_parents(None, None)
 
 
-def test_backend_without_adapter_keeps_native_policy(config, monkeypatch):
+def test_backend_without_adapter_keeps_native_policy(
+    config: NS, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from vllm_gr.platforms.interface import GRPlatform
 
     class DefaultPlatform:
@@ -115,15 +117,15 @@ def test_backend_without_adapter_keeps_native_policy(config, monkeypatch):
         validate_gr_execution_runtime(config)
 
 
-def test_missing_config_does_not_probe_platform(monkeypatch):
-    def unexpected(**kwargs):
+def test_missing_config_does_not_probe_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected(**kwargs: object) -> None:
         pytest.fail("No platform discovery outside engine construction")
 
     monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", unexpected)
     assert beam_capabilities(None) == BeamCapabilities()
 
 
-def test_hybrid_cache_admission_is_opt_in(config):
+def test_hybrid_cache_admission_is_opt_in(config: NS) -> None:
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
     from vllm_gr.v1.core.sched.beam_async_scheduler import _first_prefill_cache_pins
 

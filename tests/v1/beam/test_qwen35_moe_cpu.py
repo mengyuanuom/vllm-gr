@@ -9,6 +9,7 @@ import torch
 
 from vllm_gr.config.execution import validate_gr_execution_runtime
 from vllm_gr.platforms.ascend.beam.registry import resolve_beam_adapter
+from vllm_gr.v1.beam.capabilities import BeamCapabilities
 from vllm_gr.v1.worker.npu.v2.parallel.layout import ParallelLayout
 from vllm_gr.v1.worker.npu.v2.qwen3_5.beam_state import scoped_attention
 from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.partition import BeamPartition
@@ -16,9 +17,9 @@ from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.partition import BeamPartition
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-@pytest.fixture
-def config(monkeypatch):
-    def capabilities(config):
+@pytest.fixture  # type: ignore[misc]
+def config(monkeypatch: pytest.MonkeyPatch) -> NS:
+    def capabilities(config: NS) -> BeamCapabilities | None:
         spec = resolve_beam_adapter(config)
         return spec.capabilities if spec else None
 
@@ -50,7 +51,7 @@ def config(monkeypatch):
     )
 
 
-@pytest.mark.parametrize(
+@pytest.mark.parametrize(  # type: ignore[misc]
     ("path", "value"),
     [
         ("model_config.hf_config.qwen35_head_tp4", False),
@@ -63,7 +64,7 @@ def config(monkeypatch):
         ("device_config.device_type", "cuda"),
     ],
 )
-def test_reject_incompatible_config(config, path, value):
+def test_reject_incompatible_config(config: NS, path: str, value: object) -> None:
     *keys, attr = path.split(".")
     obj = config
     for key in keys:
@@ -74,7 +75,7 @@ def test_reject_incompatible_config(config, path, value):
         validate_gr_execution_runtime(config)
 
 
-def test_local_cache_restores_group(config):
+def test_local_cache_restores_group(config: NS) -> None:
     validate_gr_execution_runtime(config)
     spec = resolve_beam_adapter(config)
     assert spec is not None
@@ -88,8 +89,8 @@ def test_local_cache_restores_group(config):
     assert runner.vllm_config is config and runner.pcp_manager is manager
 
 
-@pytest.mark.parametrize("rank", range(4))
-def test_partition_and_owner(config, rank):
+@pytest.mark.parametrize("rank", range(4))  # type: ignore[misc]
+def test_partition_and_owner(config: NS, rank: int) -> None:
     spec = resolve_beam_adapter(config)
     adapter = spec.create()
     part = BeamPartition(128, NS(world_size=4, rank_in_group=rank))
@@ -102,7 +103,7 @@ def test_partition_and_owner(config, rank):
     assert adapter.graph is None
 
 
-def test_binding_is_scoped():
+def test_binding_is_scoped() -> None:
     a, b = torch.nn.Identity(), torch.nn.Identity()
     with (
         pytest.raises(RuntimeError, match="abort"),
@@ -113,7 +114,7 @@ def test_binding_is_scoped():
     assert a(1) == 1 and "forward" not in vars(a)
 
 
-def test_candidate_gather_keeps_score_bits(monkeypatch):
+def test_candidate_gather_keeps_score_bits(monkeypatch: pytest.MonkeyPatch) -> None:
     part = BeamPartition(128, NS(world_size=4, rank_in_group=0))
     monkeypatch.setattr(BeamPartition, "gather", lambda self, x: torch.cat([x] * 4))
     ids = torch.arange(64).reshape(32, 2)
@@ -124,11 +125,11 @@ def test_candidate_gather_keeps_score_bits(monkeypatch):
         assert torch.equal(getattr(result, k), v.repeat(4, 1))
 
 
-@pytest.mark.parametrize(
+@pytest.mark.parametrize(  # type: ignore[misc]
     "world,pcp,dual,valid",
     [(1, 1, False, True), (4, 1, False, False), (1, 4, False, False), (1, 1, True, False)],
 )
-def test_single_moe(config, world, pcp, dual, valid):
+def test_single_moe(config: NS, world: int, pcp: int, dual: bool, valid: bool) -> None:
     config.model_config.hf_config.gr_qwen35_moe_single = True
     config.model_config.hf_config.qwen35_head_tp4 = dual
     config.parallel_config.world_size = world
@@ -145,8 +146,8 @@ def test_single_moe(config, world, pcp, dual, valid):
         assert adapter.layout.value_dim == 4096
 
 
-@pytest.mark.parametrize("heads", [8, 16])
-def test_reference_attention_groups(heads):
+@pytest.mark.parametrize("heads", [8, 16])  # type: ignore[misc]
+def test_reference_attention_groups(heads: int) -> None:
     from vllm_gr.v1.worker.npu.v2.qwen3_5.beam_state import reference_decode
 
     q = torch.randn(3, heads, 256)
@@ -154,7 +155,7 @@ def test_reference_attention_groups(heads):
     k, v = torch.randn(2, 3, 2, 2, 256)
     actual = reference_decode(q, pk, pv, k, v, 1 / 16)
 
-    def expand(p, s):
+    def expand(p: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
         return torch.cat([p.expand(3, -1, -1, -1), s], 1).repeat_interleave(heads // 2, dim=2)
 
     logits = torch.einsum("bhd,bthd->bht", q, expand(pk, k)) / 16
@@ -162,9 +163,9 @@ def test_reference_attention_groups(heads):
     torch.testing.assert_close(actual, expected)
 
 
-@pytest.mark.parametrize("rows", [None, 2560, 32])
-@pytest.mark.parametrize("existing", [False, True])
-def test_capture_rewinds_moe_index_on_failure(rows, existing):
+@pytest.mark.parametrize("rows", [None, 2560, 32])  # type: ignore[misc]
+@pytest.mark.parametrize("existing", [False, True])  # type: ignore[misc]
+def test_capture_rewinds_moe_index_on_failure(rows: int | None, existing: bool) -> None:
     from vllm_gr.v1.worker.npu.v2.qwen3_5.beam_state import capture_context
 
     ctx = NS(moe_layer_index=7)
@@ -185,12 +186,12 @@ def test_capture_rewinds_moe_index_on_failure(rows, existing):
     assert vars(ctx) == before
 
 
-def test_factory_restores_after_load_failure():
+def test_factory_restores_after_load_failure() -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.experts import _bind_factory
 
-    def factory(**kwargs):
+    def factory(**kwargs: object) -> dict[str, object]:
         return kwargs
 
     module = NS(FusedMoEFactory=factory)
@@ -203,22 +204,22 @@ def test_factory_restores_after_load_failure():
     assert module.FusedMoEFactory is factory
 
 
-def test_cache_context_does_not_invent_manager(config):
+def test_cache_context_does_not_invent_manager(config: NS) -> None:
     runner = NS(vllm_config=config)
     with resolve_beam_adapter(config).cache_context(runner):
         assert runner.pcp_manager is None
     assert not hasattr(runner, "pcp_manager")
 
 
-@pytest.mark.parametrize("rank", [-1, 4])
-def test_invalid_partition_rank(rank):
+@pytest.mark.parametrize("rank", [-1, 4])  # type: ignore[misc]
+def test_invalid_partition_rank(rank: int) -> None:
     with pytest.raises(ValueError, match="rank"):
         BeamPartition(128, NS(world_size=4, rank_in_group=rank))
 
 
-@pytest.mark.parametrize("size", [1, 2, 4, 8])
-@pytest.mark.parametrize("mode", ["tp", "tp_sp"])
-def test_parallel_modes(config, size, mode):
+@pytest.mark.parametrize("size", [1, 2, 4, 8])  # type: ignore[misc]
+@pytest.mark.parametrize("mode", ["tp", "tp_sp"])  # type: ignore[misc]
+def test_parallel_modes(config: NS, size: int, mode: str) -> None:
     hf = config.model_config.hf_config
     del hf.qwen35_head_tp4
     hf.gr_qwen35_parallel = mode
@@ -241,8 +242,8 @@ def test_parallel_modes(config, size, mode):
         assert layout.head_slice(2) == (rank * 2 // size, max(1, 2 // size))
 
 
-@pytest.mark.parametrize("size,mode", [(3, "tp"), (16, "tp_sp"), (2, "sp"), (4, True)])
-def test_invalid_parallel_mode(config, size, mode):
+@pytest.mark.parametrize("size,mode", [(3, "tp"), (16, "tp_sp"), (2, "sp"), (4, True)])  # type: ignore[misc]
+def test_invalid_parallel_mode(config: NS, size: int, mode: str | bool) -> None:
     hf = config.model_config.hf_config
     del hf.qwen35_head_tp4
     hf.gr_qwen35_parallel = mode
@@ -252,13 +253,13 @@ def test_invalid_parallel_mode(config, size, mode):
         validate_gr_execution_runtime(config)
 
 
-def test_legacy_and_explicit_mode_are_mutually_exclusive(config):
+def test_legacy_and_explicit_mode_are_mutually_exclusive(config: NS) -> None:
     config.model_config.hf_config.gr_qwen35_parallel = "tp"
     assert resolve_beam_adapter(config) is None
 
 
-@pytest.mark.parametrize("size", [2, 4, 8])
-def test_replica_mapping_matches_unsharded_gqa(size):
+@pytest.mark.parametrize("size", [2, 4, 8])  # type: ignore[misc]
+def test_replica_mapping_matches_unsharded_gqa(size: int) -> None:
     from vllm_gr.v1.worker.npu.v2.qwen3_5.beam_state import reference_decode
 
     q = torch.randn(3, 16, 16)
@@ -280,7 +281,7 @@ def test_replica_mapping_matches_unsharded_gqa(size):
     torch.testing.assert_close(torch.cat(actual, 1), reference_decode(q, pk, pv, k, v, 0.25))
 
 
-def test_bad_shards():
+def test_bad_shards() -> None:
     layout = ParallelLayout(8, 1, True)
     with pytest.raises(ValueError, match="row"):
         layout.rows(127)
@@ -290,11 +291,11 @@ def test_bad_shards():
         layout.shard(torch.ones(3), 16)
 
 
-@pytest.mark.parametrize("size", [2, 4, 8])
-def test_packed_gdn_and_gqa_weight_slices(size):
+@pytest.mark.parametrize("size", [2, 4, 8])  # type: ignore[misc]
+def test_packed_gdn_and_gqa_weight_slices(size: int) -> None:
     from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.weights import gdn_weights, gqa_weights
 
-    def rows(n):
+    def rows(n: int) -> torch.Tensor:
         return torch.arange(n, dtype=torch.int16)[:, None].expand(n, 2048)
 
     layer = NS(
@@ -310,14 +311,14 @@ def test_packed_gdn_and_gqa_weight_slices(size):
     )
     for rank in range(size):
         layout = ParallelLayout(size, rank, True)
-        qkvz, ba, conv, al, dt, wo = gdn_weights(layer, layout)
+        qkvz, gates, conv, al, dt, wo = gdn_weights(layer, layout)
 
-        def expected(counts):
+        def expected(counts: list[int]) -> torch.Tensor:
             pieces = torch.arange(sum(counts)).split(counts)
             return torch.cat([x.chunk(size)[rank] for x in pieces])
 
         assert torch.equal(qkvz[:, 0], expected([2048, 2048, 4096, 4096]))
-        assert torch.equal(ba[:, 0], expected([32, 32]))
+        assert torch.equal(gates[:, 0], expected([32, 32]))
         assert torch.equal(conv[0], expected([2048, 2048, 4096]))
         assert torch.equal(al, dt) and torch.equal(dt, expected([32]))
         assert torch.equal(wo[0], expected([4096]))

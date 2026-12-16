@@ -6,7 +6,9 @@ cd "$(dirname "$0")/../.."
 : "${GR_QWEN3_5_MODEL:?Set GR_QWEN3_5_MODEL to the local checkpoint}"
 : "${GR_QWEN3_5_ARTIFACT:?Set GR_QWEN3_5_ARTIFACT to the matching SID directory}"
 : "${GR_QWEN3_5_OPP:?Set GR_QWEN3_5_OPP to the custom_transformer vendor directory}"
+# shellcheck source=/dev/null
 source "${Q35_CANN_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}"
+# shellcheck source=/dev/null
 source "${Q35_ATB_ENV:-/usr/local/Ascend/nnal/atb/set_env.sh}" --cxx_abi=1
 fla=$(python -c 'import importlib.util,pathlib;print(pathlib.Path(importlib.util.find_spec("fla_npu").origin).parent/"opp/vendors/fla_npu_transformer")')
 for dir in "$fla" "$GR_QWEN3_5_OPP"; do

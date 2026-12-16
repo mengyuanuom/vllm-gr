@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Shape-specialized 8-head gating for Qwen35 TP4. Packed BA input."""
+"""Shape-specialized 8-head gating for Qwen35 TP4. Packed gate inputs."""
 
 import torch
 from vllm.triton_utils import tl, triton
 
 
 @triton.jit
-def _gate8(BA, A_LOG, DT, G, BETA, ROWS: tl.constexpr):
+def _gate8(GATES, A_LOG, DT, G, BETA, ROWS: tl.constexpr):
     row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     head = tl.arange(0, 8)
     offset = row[:, None] * 16 + head[None, :]
-    b = tl.load(BA + offset).to(tl.float32)
-    a = tl.load(BA + offset + 8).to(tl.float32)
+    b = tl.load(GATES + offset).to(tl.float32)
+    a = tl.load(GATES + offset + 8).to(tl.float32)
     bias = tl.load(DT + head).to(tl.float32)
     log = tl.load(A_LOG + head).to(tl.float32)
     x = a + bias[None, :]
@@ -23,17 +23,17 @@ def _gate8(BA, A_LOG, DT, G, BETA, ROWS: tl.constexpr):
     tl.store(BETA + dst, tl.sigmoid(b).to(BETA.dtype.element_ty))
 
 
-def gate8(al, ba, dt):
-    n = ba.shape[0]
+def gate8(al, gates, dt):
+    n = gates.shape[0]
     assert (
         n in (10240, 128)
-        and ba.shape[1] == 16
-        and ba.is_contiguous()
+        and gates.shape[1] == 16
+        and gates.is_contiguous()
         and al.numel() == dt.numel() == 8
     )
-    g = torch.empty((1, n, 8), device=ba.device, dtype=torch.float32)
-    beta = torch.empty_like(g, dtype=ba.dtype)
-    _gate8[(n // (256 if n == 10240 else 8),)](ba, al, dt, g, beta, 256 if n == 10240 else 8)
+    g = torch.empty((1, n, 8), device=gates.device, dtype=torch.float32)
+    beta = torch.empty_like(g, dtype=gates.dtype)
+    _gate8[(n // (256 if n == 10240 else 8),)](gates, al, dt, g, beta, 256 if n == 10240 else 8)
     return g, beta
 
 

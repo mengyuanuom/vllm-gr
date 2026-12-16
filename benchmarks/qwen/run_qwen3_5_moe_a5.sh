@@ -44,7 +44,9 @@ fi
 runtime=${CONDA_PREFIX:?Activate the A5 environment}
 ops=${Q35_OPS_ROOT:-$runtime/opt/qwen35}
 assets=$ops/qwen
+# shellcheck source=/dev/null
 source "${Q35_CANN_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}"
+# shellcheck source=/dev/null
 source "${Q35_ATB_ENV:-/usr/local/Ascend/nnal/atb/set_env.sh}" --cxx_abi=1
 export PATH="$runtime/bin:$PATH" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 export LD_LIBRARY_PATH="$assets/native:$runtime/lib:${LD_LIBRARY_PATH:-}"

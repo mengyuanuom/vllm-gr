@@ -162,7 +162,8 @@ class AscendGRWorker(NPUWorker):
     def compile_or_warm_up_model(self):
         beam = getattr(self.model_runner, "_gr_ascend_beam", None)
         if (
-            getattr(beam, "beam_execution", None) is not None
+            beam is not None
+            and getattr(beam, "beam_execution", None) is not None
             and beam.capabilities.manages_own_graph
         ):
             from vllm_ascend.worker.worker import CompilationTimes, set_random_seed

@@ -16,7 +16,7 @@ class Qwen35MoESpec:
     sequence_parallel: bool
 
     @property
-    def capabilities(self):
+    def capabilities(self) -> AscendBeamCapabilities:
         return AscendBeamCapabilities(
             parallel_sizes=(("prefill_context_parallel_size", self.group_size),),
             supports_hybrid_text=True,

@@ -32,10 +32,10 @@ def forward(self, st, hidden_states, output=None):
         if "_packed_qkvzba" not in cache:
             cache["_packed_qkvzba"] = torch.cat((wq, wb), 0)
         packed, x = project(st, hidden_states, cache["_packed_qkvzba"], True)
-        qkvz, ba = packed.split([wq.shape[0], wb.shape[0]], -1)
+        qkvz, gates = packed.split([wq.shape[0], wb.shape[0]], -1)
     else:
         qkvz, x = project(st, hidden_states, wq, True)
-        ba = linear(x, wb)
+        gates = linear(x, wb)
     n = x.shape[0]
     if n != st.total_rows:
         raise RuntimeError("GDN input does not contain all token rows")
@@ -48,12 +48,12 @@ def forward(self, st, hidden_states, output=None):
         if "_flat_constants" not in cache:
             cache["_flat_constants"] = (al.repeat(256), dt.repeat(256))
         la, da = cache["_flat_constants"]
-        b, a = ba.chunk(2, -1)
+        b, a = gates.chunk(2, -1)
         g, beta = flat_gate(la, a.contiguous(), b.contiguous(), da)
     elif value_heads == 8 and FAST_GATE == "1" and n in (10240, 128):
-        g, beta = gate8(al, ba, dt)
+        g, beta = gate8(al, gates, dt)
     else:
-        b, a = ba.chunk(2, -1)
+        b, a = gates.chunk(2, -1)
         g, beta = DeviceOperator.fused_gdn_gating(al, a.contiguous(), b.contiguous(), dt)
     qkv = qkv.contiguous()
     if st.prefill:

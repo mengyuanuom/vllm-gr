@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+# Copyright contributors to the vLLM project
 """Rank-local Beam rows and collective operations in GR execution order."""
 
 from __future__ import annotations

@@ -35,6 +35,7 @@ class ShardedState:
         self.prefix_kv = {}
         self.suffix_kv = {}
         self.gdn = {}
+        self.prefill_tokens: int | None = None
         self.parents = None
         self.seen = set()
         self.chunk_builder = SimpleNamespace(vllm_config=config)
@@ -101,6 +102,8 @@ class ShardedState:
             self.query_start = torch.arange(self.total_rows + 1, dtype=torch.int32, device=device)
             self.slots = self.query_start[:-1]
             length = self.prefill_tokens
+            if length is None:
+                raise RuntimeError("Decode requires a completed Prefill")
             self.xattention_metadata = (
                 torch.arange(length // 128, dtype=torch.int32, device=device).view(1, -1),
                 torch.full((1,), length, dtype=torch.int32, device=device),
@@ -112,7 +115,6 @@ class ShardedGraph(ShardedState):
     def __init__(self, config, size, sequence_parallel):
         super().__init__(config, size, sequence_parallel)
         self.entries = {}
-        self.prefill_tokens = None
 
         self.layers = None
         self.shards = {}
@@ -200,6 +202,8 @@ class ShardedGraph(ShardedState):
         self.full_pos = static_pos
         parent_buf = None
         if not self.prefill:
+            if self.parents is None:
+                raise RuntimeError("Decode capture requires parent beam indices")
             parent_buf = self.parents.clone()
             self.all_parents = parent_buf
             # Ascend GDN expects the initial offset followed by one length per beam.

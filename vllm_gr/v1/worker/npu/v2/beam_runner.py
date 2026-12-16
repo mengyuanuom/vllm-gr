@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
@@ -19,9 +21,11 @@ from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
     GR_RETIRE_RESULT_ATTR,
     GR_STAGE_OUTPUT_ATTR,
+    GRDispatchSession,
     GRRetireMetadata,
     GRRetireResult,
     GRStageKind,
+    GRStageMetadata,
     validate_dispatch_session,
     validate_dispatch_step,
 )
@@ -87,10 +91,12 @@ class AscendBeamExecution:
             if self.sid_vocab is None:
                 raise ValueError("Stage LM Head needs an available stage vocabulary")
             self.projection = StageProjection.from_model(runner.get_model(), self.sid_vocab)
-        self.session = None
-        self.owner_generation = None
-        self.previous = None
-        self.pending = None
+        self.session: GRDispatchSession | None = None
+        self.owner_generation: int | None = None
+        self.previous: GRStageMetadata | None = None
+        self.pending: tuple[GRStageMetadata, BeamBatchExecutionView, torch.Tensor | None] | None = (
+            None
+        )
         self.beams = None
         self.suffix = None
         self._suffix_scratch = None
@@ -103,14 +109,14 @@ class AscendBeamExecution:
         self._decode_block_table = None
         self.trie_ids: tuple[int, ...] = ()
         self.request_ids: tuple[str, ...] = ()
-        self.last_retirement = None
+        self.last_retirement: GRRetireMetadata | None = None
         self._failed = False
         self._rejected_stage: tuple[int, BeamBatchResult] | None = None
-        self._active_version = None
-        self._active_backend = None
-        self._terminal_pending = None
-        self._terminal_copy_stream = None
-        self._terminal_host_buffer = None
+        self._active_version: str | None = None
+        self._active_backend: Any | None = None
+        self._terminal_pending: AscendAsyncBeamOutput | None = None
+        self._terminal_copy_stream: Any | None = None
+        self._terminal_host_buffer: torch.Tensor | None = None
         self._terminal_source = None
 
     def assert_drained(self):
@@ -398,6 +404,8 @@ class AscendBeamExecution:
                 failure if metadata.dispatch_id == failed_dispatch else None,
                 rejected=True,
             )
+        if logits is None:
+            raise RuntimeError("GR sampling requires logits for an accepted stage")
         temperatures = self._temperatures
         if self._active_backend is not None:
             partition = self.adapter.partition if self.adapter is not None else None

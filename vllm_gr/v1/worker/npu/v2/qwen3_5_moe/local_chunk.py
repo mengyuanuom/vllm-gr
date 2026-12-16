@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# SPDX-FileCopyrightText: Songlin Yang, Yu Zhang
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+# Copyright contributors to the vLLM project
+# Adapted from the vLLM-Ascend Gated DeltaNet implementation.
 #
 # This file contains code copied from the flash-linear-attention project.
 # The original source code was licensed under the MIT license and included
