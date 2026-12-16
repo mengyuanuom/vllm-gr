@@ -12,11 +12,10 @@ import torch.distributed as dist
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 
+from ..parallel.layout import ParallelLayout
 from ..qwen3_5.beam_state import capture_context, scoped_attention
 from ..qwen3_5.graph import GraphEntry
-from ..parallel.layout import ParallelLayout
 from .partition import BeamPartition
-
 
 logger = logging.getLogger(__name__)
 

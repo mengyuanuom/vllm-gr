@@ -10,7 +10,9 @@
 import os
 
 import torch
-from vllm_ascend.ops.triton.fla.chunk_delta_h import chunk_gated_delta_rule_fwd_h  # noqa: F401
+from vllm_ascend.ops.triton.fla.chunk_delta_h import (  # noqa: F401
+    chunk_gated_delta_rule_fwd_h,
+)
 from vllm_ascend.ops.triton.fla.chunk_o import chunk_fwd_o  # noqa: F401
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
 from vllm_ascend.ops.triton.fla.cumsum import chunk_local_cumsum

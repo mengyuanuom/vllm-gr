@@ -3,9 +3,9 @@
 import torch
 import torch_npu
 
+from ..parallel.collectives import output_project, project
 from ..qwen3_5.beam_state import reference_decode
 from .weights import gqa_weights
-from ..parallel.collectives import output_project, project
 
 
 def forward(self, st, positions, hidden_states, output=None):
