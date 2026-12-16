@@ -4,17 +4,29 @@
 set -eo pipefail
 cd "$(dirname "$0")/../.."
 r=$PWD
-: "${Q35_MODEL:?Set Q35_MODEL to the 35B checkpoint}"
-: "${Q35_ARTIFACT:?Set Q35_ARTIFACT to the video table directory}"
+die() { echo "$*" >&2; exit 2; }
+plan=0
 while (( $# )); do
     case "$1" in
         --tp) Q35_CARDS=${2:?Missing TP degree}; shift 2 ;;
         --devices) Q35_DEVICES=${2:?Missing device list}; shift 2 ;;
         --enable-sp) Q35_PARALLEL=tp_sp; shift ;;
         --disable-sp) Q35_PARALLEL=tp; shift ;;
+        --plan) plan=1; shift ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
+if [[ -n ${Q35_DEVICES:-} ]]; then
+    [[ $Q35_DEVICES =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]] || die "Invalid NPU IDs"
+    IFS=, read -ra ids <<< "$Q35_DEVICES"
+    seen=,
+    for id in "${ids[@]}"; do
+        [[ $seen != *",$id,"* ]] || die "Repeated NPU ID: $id"
+        seen+="$id,"
+    done
+    [[ ${Q35_CARDS:-${#ids[@]}} == "${#ids[@]}" ]] || die "TP degree and device count differ"
+    Q35_CARDS=${#ids[@]}
+fi
 export Q35_CARDS=${Q35_CARDS:-4}
 case "$Q35_CARDS" in
     1) devices=${Q35_DEVICE:-0}; default_mode=tp ;;
@@ -29,33 +41,45 @@ case "$Q35_PARALLEL" in
     *) echo "Q35_PARALLEL must be tp or tp_sp" >&2; exit 2 ;;
 esac
 export ASCEND_RT_VISIBLE_DEVICES=${Q35_DEVICES:-$devices}
-if [[ "$Q35_CARDS" == 1 ]]; then
-    [[ "$ASCEND_RT_VISIBLE_DEVICES" =~ ^[0-9]+$ ]] || { echo "Expected one NPU ID" >&2; exit 2; }
-    export GR_QWEN3_5_XATTENTION=${Q35_SINGLE_XA:-1} GR_QWEN3_5_EAGER=0
+if [[ $Q35_CARDS == 1 ]]; then
+    [[ $Q35_PARALLEL == tp ]] || die "SP needs at least two NPUs"
+    [[ $ASCEND_RT_VISIBLE_DEVICES =~ ^[0-9]+$ ]] || die "Expected one NPU ID"
     unset RANK_TABLE_FILE
-else
-    unset GR_QWEN3_5_XATTENTION
-fi
-if [[ "$Q35_CARDS" == 4 ]]; then
-    export Q35_FAST_H=${Q35_FAST_H:-1} Q35_GATE8=${Q35_GATE8:-flat}
-    export Q35_RS=${Q35_RS:-0} Q35_AG=${Q35_AG:-1} Q35_PACK_DECODE=${Q35_PACK_DECODE:-1}
 fi
 
+# Select operators by execution mode. Single-device and sharded adapters
+# currently consume different XAttention flags.
+xa=${VLLM_GR_QWEN35_XATTENTION:-1}
+if [[ $Q35_CARDS == 1 ]]; then xa=${Q35_SINGLE_XA:-$xa}; fi
+export VLLM_GR_QWEN35_XATTENTION=$xa GR_QWEN3_5_XATTENTION=$xa GR_QWEN3_5_EAGER=0
+export Q35_FAST_H=${Q35_FAST_H:-0} Q35_GATE8=${Q35_GATE8:-0}
+export Q35_RS=${Q35_RS:-0} Q35_PACK_DECODE=${Q35_PACK_DECODE:-1}
+export Q35_AG=${Q35_AG:-1}
+if [[ $Q35_PARALLEL == tp ]]; then Q35_AG=0; fi
+[[ $xa =~ ^[01]$ && $Q35_AG =~ ^[01]$ ]] || die "Expected 0 or 1 for XAttention and Q35_AG"
+echo "Q35_PLAN devices=$ASCEND_RT_VISIBLE_DEVICES cards=$Q35_CARDS parallel=$Q35_PARALLEL xa=$xa ag=$Q35_AG"
+if (( plan )); then exit 0; fi
+
+: "${Q35_MODEL:?Set Q35_MODEL to the 35B checkpoint}"
+: "${Q35_ARTIFACT:?Set Q35_ARTIFACT to the video table directory}"
 runtime=${CONDA_PREFIX:?Activate the A5 environment}
 ops=${Q35_OPS_ROOT:-$runtime/opt/qwen35}
 assets=$ops/qwen
 # shellcheck source=/dev/null
 source "${Q35_CANN_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}"
+ir_env=${Q35_IR_ENV:-$ASCEND_TOOLKIT_HOME/share/info/ascendnpu-ir/bin/set_env.sh}
+# shellcheck source=/dev/null
+if [[ -r $ir_env ]]; then source "$ir_env"; fi
 # shellcheck source=/dev/null
 source "${Q35_ATB_ENV:-/usr/local/Ascend/nnal/atb/set_env.sh}" --cxx_abi=1
 export PATH="$runtime/bin:$PATH" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 export LD_LIBRARY_PATH="$assets/native:$runtime/lib:${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="$r:${PYTHONPATH:-}"
 vendors=()
-if [[ "$Q35_CARDS" == 4 || "$GR_QWEN3_5_XATTENTION" == 1 ]]; then
+if [[ $xa == 1 ]]; then
     vendors+=("$assets/xa128/opp-xa256/vendors/custom_xllm_math")
 fi
-if [[ "$Q35_CARDS" == 4 || "$Q35_CARDS" == 1 ]]; then
+if [[ $Q35_CARDS != 1 && $Q35_FAST_H == 1 ]]; then
     fla=$(python -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("fla_npu").origin).parent / "opp/vendors/fla_npu_transformer")')
     vendors+=("$fla")
 fi
@@ -66,7 +90,7 @@ for vendor in "${vendors[@]}"; do
     export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 done
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
-export VLLM_GR_QWEN35_XATTENTION=$((Q35_CARDS == 4)) VLLM_ASCEND_ENABLE_PACKED_PCP=$((Q35_CARDS > 1)) VLLM_ASCEND_ENABLE_FLASHCOMM1=0
+export VLLM_ASCEND_ENABLE_PACKED_PCP=$((Q35_CARDS > 1)) VLLM_ASCEND_ENABLE_FLASHCOMM1=0
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=4 VLLM_ENABLE_V1_MULTIPROCESSING=0
 export HCCL_CONNECT_TIMEOUT=180 HCCL_OP_EXPANSION_MODE=CCU_MS
 if [[ "$Q35_CARDS" != 1 ]]; then

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import torch
 
-from .beam_state import capture_context, scoped_attention
+from .beam_state import capture_context, scoped_attention, xattention_decode_metadata
 from .layout import DENSE_08
 
 logger = logging.getLogger(__name__)
@@ -78,11 +78,10 @@ class DenseState:
             length = self.prefill_tokens
             if length is None:
                 raise RuntimeError("Decode requires a completed Prefill")
-            self.xattention_metadata = (
-                torch.arange(length // 128, dtype=torch.int32, device=device).view(1, -1),
-                torch.full((1,), length, dtype=torch.int32, device=device),
-                torch.full((1,), self.step, dtype=torch.int32, device=device),
-            )
+            if self.use_xattention:
+                self.xattention_metadata = xattention_decode_metadata(
+                    length, self.xattention_page_size, self.step, device
+                )
 
 
 @dataclass

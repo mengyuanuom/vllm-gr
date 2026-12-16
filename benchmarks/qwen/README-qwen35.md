@@ -18,24 +18,31 @@ GR_QWEN3_5_DEVICE=0 GR_QWEN3_5_EAGER=0 bash benchmarks/qwen/run_qwen3_5_a5.sh
 
 Set `Q35_MODEL`, `Q35_ARTIFACT` and `Q35_OPS_ROOT`. The latter contains
 `opp-v034-a5/vendors/custom_transformer`, `qwen/native` and, for XAttention,
-`qwen/xa128/opp-xa256/vendors/custom_xllm_math`. The one- and four-device paths
-also require FLA NPU. Set `Q35_CANN_ENV`, `Q35_ATB_ENV` or `Q35_HCCL_ROOT` if the
-installed environment scripts or local HCCL topology file differ from the defaults.
+`qwen/xa128/opp-xa256/vendors/custom_xllm_math`. FLA NPU is optional.
+The matching xLLM `custom_ops_lib` Python extension must be importable by
+the active interpreter and expose `x_attention`. If installed outside the
+environment, add its directory to `PYTHONPATH`. Use `Q35_CANN_ENV`,
+`Q35_ATB_ENV` or `Q35_HCCL_ROOT` to override the runtime script paths or
+the local HCCL topology file.
 
 ```bash
-bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --tp 1 --devices 0
-bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --tp 2 --devices 0,1 --disable-sp
-bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --tp 4 --devices 0,1,2,3 --enable-sp
-bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --tp 8 --devices 0,1,2,3,4,5,6,7 --enable-sp
+bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 0
+bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 0,1
+bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 0,1,2,3
+bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 0,1,2,3,4,5,6,7
 ```
 
-Run one command at a time. CLI flags override `Q35_CARDS`, `Q35_DEVICES` and
-`Q35_PARALLEL=tp|tp_sp`. Without overrides the launcher uses four cards and SP.
-Single-device execution treats both modes identically. Set `Q35_SINGLE_XA=0`
-for single-device reference Decode. For each degree, the native TP size stays
-at one so the loader keeps every expert on every device. The Python entrypoint
-sets `hf_overrides={"gr_qwen35_parallel": mode}` and uses a PCP group of size
-`cards` for model-owned collectives. Keep EP, PP, DP and DCP disabled.
+Run one command at a time. Use `--plan` to print the operator policy without
+loading weights or initializing an NPU. The launcher infers the degree from
+`--devices`. An explicit `--tp N` must match the number of distinct IDs. With
+neither option it uses four devices. Single-device runs use TP1. Multi-device
+runs default to TP+SP. Use `--disable-sp` for pure TP or `--enable-sp` to
+override `Q35_PARALLEL=tp`. The corresponding environment variables are
+`Q35_CARDS`, `Q35_DEVICES` and `Q35_PARALLEL`.
+
+Native TP stays at one to keep every BF16 expert on each device. The adapter
+uses a PCP process group for communication and implements head sharding
+itself. Keep EP, PP, DP and DCP disabled.
 
 | TP | GQA Q/KV heads per rank | GDN K/V heads | SP Prefill/Decode rows |
 | --- | --- | --- | --- |
@@ -48,11 +55,15 @@ TP keeps all rows on each device and sums the partial output projections with
 AllReduce. TP with SP gathers input rows for head-parallel projection and
 reduce-scatters partial outputs before the replicated experts. Only SP gathers
 rank-local Decode candidates. Adjacent TP ranks share a KV head when TP exceeds
-two. The four-card fast path retains fused Prefill AllGather/MatMul with SP,
-GDN gating, FLA state updates, packed Decode projections and XAttention.
-Two and eight cards use standard collectives, native GDN gating and state
-updates, and reference shared-prefix Decode. Validate on the target hardware
-before drawing performance or quality conclusions.
+two. SP splits rows within the block. It does not partition the Beam search.
+
+All degrees use XAttention for both GQA Decode steps. The shared prompt must
+fill whole 128-token pages. Multi-device runs pack the GDN Decode projections
+and use native GDN state updates by default. The shared expert can overlap
+with routed experts. TP+SP fuses AllGather and MatMul during Prefill on
+2, 4 and 8 devices. Set `Q35_AG=0` for a same-layout comparison with separate
+operations. Decode gathers rows before the projection. Pure TP and single
+device runs skip the input gather.
 
 The adapter accepts one cold request with 10,240 input tokens, a fixed width
 of 128 and three SID selections. The driver uses a synthetic prompt. Read

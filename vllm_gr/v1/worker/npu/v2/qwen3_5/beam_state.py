@@ -8,6 +8,18 @@ from functools import partial
 import torch
 
 
+def xattention_decode_metadata(length: int, page_size: int, step: int, device: torch.device):
+    """Build a shared prefix page table for the XAttention Decode graph."""
+    pages, tail = divmod(length, page_size)
+    if tail:
+        raise ValueError("XAttention requires a page-aligned prompt")
+    return (
+        torch.arange(pages, dtype=torch.int32, device=device).view(1, -1),
+        torch.full((1,), length, dtype=torch.int32, device=device),
+        torch.full((1,), step, dtype=torch.int32, device=device),
+    )
+
+
 def select_parents(state: torch.Tensor, parents: torch.Tensor) -> torch.Tensor:
     """Give siblings independent rows even when a parent occurs more than once."""
     return state.index_select(0, parents)

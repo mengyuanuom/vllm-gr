@@ -13,7 +13,11 @@ from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 
 from ..parallel.layout import ParallelLayout
-from ..qwen3_5.beam_state import capture_context, scoped_attention
+from ..qwen3_5.beam_state import (
+    capture_context,
+    scoped_attention,
+    xattention_decode_metadata,
+)
 from ..qwen3_5.graph import GraphEntry
 from .partition import BeamPartition
 
@@ -57,9 +61,7 @@ class ShardedState:
         self.prefill = execution.kind == "prefill"
         self.is_last = is_last
         self.step = execution.stage_index
-        self.use_xattention = (
-            not self.prefill and self.size == 4 and os.getenv("VLLM_GR_QWEN35_XATTENTION") == "1"
-        )
+        self.use_xattention = not self.prefill and os.getenv("VLLM_GR_QWEN35_XATTENTION") == "1"
         self.seen.clear()
         if self.prefill:
             self.total_rows = execution.num_prompt_tokens_by_request[0]
@@ -104,11 +106,10 @@ class ShardedState:
             length = self.prefill_tokens
             if length is None:
                 raise RuntimeError("Decode requires a completed Prefill")
-            self.xattention_metadata = (
-                torch.arange(length // 128, dtype=torch.int32, device=device).view(1, -1),
-                torch.full((1,), length, dtype=torch.int32, device=device),
-                torch.full((1,), self.step, dtype=torch.int32, device=device),
-            )
+            if self.use_xattention:
+                self.xattention_metadata = xattention_decode_metadata(
+                    length, self.xattention_page_size, self.step, device
+                )
 
 
 class ShardedGraph(ShardedState):

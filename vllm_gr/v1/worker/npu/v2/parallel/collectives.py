@@ -23,7 +23,7 @@ def comm_name(st):
 def project(st, hidden, weight, keep_input):
     if not st.layout.split_rows:
         return linear(hidden, weight), hidden
-    if st.prefill and st.size == 4 and AG == "1":
+    if st.prefill and AG == "1":
         import torch_npu
 
         return torch_npu.npu_all_gather_base_mm(

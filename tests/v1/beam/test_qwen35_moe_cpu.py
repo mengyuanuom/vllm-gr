@@ -2,7 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Host checks for the NPU MoE adapter without a vendor runtime."""
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -10,8 +15,12 @@ import torch
 from vllm_gr.config.execution import validate_gr_execution_runtime
 from vllm_gr.platforms.ascend.beam.registry import resolve_beam_adapter
 from vllm_gr.v1.beam.capabilities import BeamCapabilities
+from vllm_gr.v1.worker.npu.v2.parallel import collectives
 from vllm_gr.v1.worker.npu.v2.parallel.layout import ParallelLayout
-from vllm_gr.v1.worker.npu.v2.qwen3_5.beam_state import scoped_attention
+from vllm_gr.v1.worker.npu.v2.qwen3_5.beam_state import (
+    scoped_attention,
+    xattention_decode_metadata,
+)
 from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.partition import BeamPartition
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
@@ -326,3 +335,85 @@ def test_packed_gdn_and_gqa_weight_slices(size: int) -> None:
         kv = torch.arange(512).chunk(2)[rank // (size // 2)]
         assert torch.equal(qkv[:, 0], torch.cat([expected([8192]), kv + 8192, kv + 8704]))
         assert torch.equal(out[0], wo[0])
+
+
+def test_shared_xattention_pages() -> None:
+    device = torch.device("cpu")
+    pages, lengths, steps = xattention_decode_metadata(10240, 128, 2, device)
+    assert pages.tolist() == [list(range(80))]
+    assert lengths.tolist() == [10240]
+    assert steps.tolist() == [2]
+    with pytest.raises(ValueError, match="page-aligned"):
+        xattention_decode_metadata(10239, 128, 1, device)
+
+
+def _launch_plan(*args: str) -> subprocess.CompletedProcess[str]:
+    root = Path(__file__).resolve().parents[3]
+    script = root / "benchmarks/qwen/run_qwen3_5_moe_a5.sh"
+    return subprocess.run(
+        ["bash", str(script), "--plan", *args],
+        env={"PATH": os.environ["PATH"]},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("size", [1, 2, 4, 8])  # type: ignore[misc]
+def test_launcher_operator_policy(size: int) -> None:
+    devices = ",".join(map(str, range(size)))
+    result = _launch_plan("--devices", devices)
+    assert result.returncode == 0, result.stderr
+    mode = "tp_sp" if size > 1 else "tp"
+    assert f"cards={size} parallel={mode} xa=1 ag={int(size > 1)}" in result.stdout
+    pure_tp = _launch_plan("--devices", devices, "--disable-sp")
+    assert pure_tp.returncode == 0, pure_tp.stderr
+    assert "parallel=tp xa=1 ag=0" in pure_tp.stdout
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "args",
+    [
+        ("--devices", "0,0"),
+        ("--devices", "0,1,2"),
+        ("--devices", "0", "--enable-sp"),
+        ("--devices", "0,1", "--tp", "4"),
+    ],
+)
+def test_launcher_rejects_invalid_layout(args: tuple[str, ...]) -> None:
+    assert _launch_plan(*args).returncode == 2
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])  # type: ignore[misc]
+def test_fuse_only_sp_prefill(size: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    hidden = torch.ones(2, 3)
+    weight = torch.ones(4, 3)
+    gathered = hidden.repeat(size, 1)
+    expected = gathered @ weight.t()
+    fused = Mock(return_value=(expected, gathered))
+    monkeypatch.setitem(sys.modules, "torch_npu", NS(npu_all_gather_base_mm=fused))
+    monkeypatch.setattr(collectives, "AG", "1")
+    state = NS(
+        layout=NS(split_rows=True),
+        size=size,
+        prefill=True,
+        _q35_hcom="group",
+        gather=Mock(return_value=gathered),
+    )
+    result, rows = collectives.project(state, hidden, weight, True)
+    assert result is expected and rows is gathered
+    assert fused.call_args.args[2:] == ("group", size)
+    state.gather.assert_not_called()
+
+    state.prefill = False
+    result, _ = collectives.project(state, hidden, weight, True)
+    torch.testing.assert_close(result, expected)
+    state.gather.assert_called_once_with(hidden)
+
+    state.layout.split_rows = False
+    state.prefill = True
+    result, _ = collectives.project(state, hidden, weight, True)
+    torch.testing.assert_close(result, hidden @ weight.t())
+    fused.assert_called_once()
+    state.gather.assert_called_once()
