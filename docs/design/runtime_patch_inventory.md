@@ -309,6 +309,20 @@ implements the native DeviceAllocator contract.
 
 Risk: `medium`; process roles: `main`, `engine_core`, `worker`
 
+### GR-PATCH-024 - Qwen3.5 replicated experts during model loading
+
+Scope: `backend`; backend ID: `ascend`
+
+Only the multi-rank Qwen3.5 MoE adapter temporarily binds
+`qwen3_next.FusedMoEFactory` while loading weights. Other threads delegate to
+the original factory. The loader restores it on success or failure. Single-device
+adapters do not install it. Remove this binding once the native factory accepts
+local replicated routing independently of the PCP group.
+
+During graph capture, attention overrides belong to individual layer instances
+and are restored on exit. The CPU tests cover instance restoration and factory
+isolation in `tests/v1/beam/test_qwen35_moe_cpu.py`.
+
 ## Retired patches
 
 Retired IDs stay in the YAML inventory for traceability. They have no active

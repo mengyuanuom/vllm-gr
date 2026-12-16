@@ -13,6 +13,8 @@ import numpy as np
 import torch
 from vllm.logger import init_logger
 
+from vllm_gr.platforms.ascend.beam.base import AscendBeamCapabilities
+from vllm_gr.platforms.ascend.beam.registry import resolve_beam_adapter
 from vllm_gr.v1.attention.backends.ascend_v2 import (
     AscendAttentionMetadata,
     BeamDecodeMetadata,
@@ -55,6 +57,10 @@ class AscendBeamRuntime:
         self.native = native
         self.gr = config
         self.vllm_config = native.vllm_config
+        self.adapter_spec = resolve_beam_adapter(self.vllm_config)
+        self.capabilities = (
+            self.adapter_spec.capabilities if self.adapter_spec else AscendBeamCapabilities()
+        )
         self.device = native.device
         self.requests = {}
         self.graph_manager = None
@@ -65,6 +71,10 @@ class AscendBeamRuntime:
         self.beam_workspace = None
         self.candidate_workspace = None
         self._causal_mask = None
+
+    @property
+    def requires_beam_kv_allocation(self) -> bool:
+        return self.beam_execution is not None and self.capabilities.requires_beam_kv_allocation
 
     @property
     def model_config(self):
@@ -123,7 +133,12 @@ class AscendBeamRuntime:
         elif self.constraint_backend is None:
             options["stage_lm_head"] = False
         self.beam_execution = AscendBeamExecution(
-            self, gr, options, self.constraint_backend, tokenizer
+            self,
+            gr,
+            options,
+            self.constraint_backend,
+            tokenizer,
+            adapter=self.adapter_spec.create() if self.adapter_spec else None,
         )
 
         candidates = max(width, resolve_candidate_width(gr))
@@ -141,7 +156,7 @@ class AscendBeamRuntime:
                 rows, candidate_vocab, candidates, self.device
             )
 
-        if not model.enforce_eager:
+        if not model.enforce_eager and not self.capabilities.manages_own_graph:
             self.graph_manager = AscendGraphManager(self, gr, options)
 
     @torch.inference_mode()
@@ -215,6 +230,8 @@ class AscendBeamRuntime:
             raise
 
     def _can_project_stage_logits(self) -> bool:
+        if not self.capabilities.supports_stage_projection:
+            return False
         from vllm_gr.ops.sliced_logits import uses_direct_qwen_logits
 
         from .stage_projection import supported_projection_parts
@@ -234,6 +251,8 @@ class AscendBeamRuntime:
         self.kv_cache = BeamKVCache(config, caches, physical_blocks)
 
     def release_cache(self):
+        if self.beam_execution is not None and self.beam_execution.adapter is not None:
+            self.beam_execution.adapter.reset()
         if self.graph_manager is not None:
             self.graph_manager.close()
         self.kv_cache = None

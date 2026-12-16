@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+"""Host-only checks for Beam adapter selection and parent-state isolation."""
+
+from types import SimpleNamespace as NS
+
+import pytest
+import torch
+
+from vllm_gr.config.execution import validate_gr_execution_runtime
+from vllm_gr.platforms.ascend.beam.registry import resolve_beam_adapter
+from vllm_gr.v1.beam.capabilities import BeamCapabilities, beam_capabilities
+
+pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
+
+
+@pytest.fixture
+def config(monkeypatch):
+    def capabilities(config):
+        spec = resolve_beam_adapter(config)
+        return spec.capabilities if spec else None
+
+    platform = NS(get_beam_capabilities=capabilities)
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda **kwargs: platform)
+
+    text = NS(model_type="qwen3_5_text", hidden_size=1024, num_hidden_layers=24)
+    hf = NS(model_type="qwen3_5", text_config=text, gr_qwen3_5_dense=True)
+    return NS(
+        model_config=NS(hf_config=hf, is_hybrid=True, is_multimodal_model=True),
+        parallel_config=NS(world_size=1, enable_expert_parallel=False),
+        scheduler_config=NS(async_scheduling=True),
+        device_config=NS(device_type="npu"),
+        cache_config=NS(enable_prefix_caching=False),
+    )
+
+
+def test_default_preserves_uniform_decoder(config):
+    del config.model_config.hf_config.gr_qwen3_5_dense
+    assert resolve_beam_adapter(config) is None
+    assert beam_capabilities(config) == BeamCapabilities()
+    with pytest.raises(ValueError, match="uniform text decoder"):
+        validate_gr_execution_runtime(config)
+    config.model_config = NS()
+    validate_gr_execution_runtime(config)
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("model_config.hf_config.gr_qwen3_5_dense", False),
+        ("model_config.hf_config.gr_qwen3_5_dense", "false"),
+        ("model_config.hf_config.model_type", "other"),
+        ("model_config.hf_config.text_config.hidden_size", 2048),
+        ("model_config.hf_config.text_config.num_hidden_layers", 32),
+        ("model_config.is_encoder_decoder", True),
+        ("parallel_config.enable_expert_parallel", True),
+        ("parallel_config.world_size", 4),
+        ("device_config.device_type", "cuda"),
+        ("cache_config.enable_prefix_caching", True),
+    ],
+)
+def test_unsupported_config_keeps_native_checks(config, path, value):
+    node = config
+    *fields, key = path.split(".")
+    for field in fields:
+        node = getattr(node, field)
+    setattr(node, key, value)
+    assert resolve_beam_adapter(config) is None
+    with pytest.raises(ValueError, match="uniform text decoder"):
+        validate_gr_execution_runtime(config)
+
+
+def test_adapter_does_not_relax_other_checks(config):
+    validate_gr_execution_runtime(config)
+    caps = beam_capabilities(config)
+    assert caps.supports_hybrid_text and caps.supports_hybrid_cache and caps.manages_own_graph
+    assert not caps.requires_beam_kv_allocation and not caps.supports_stage_projection
+    config.model_config.quantization = "fp8"
+    with pytest.raises(ValueError, match="quantization"):
+        validate_gr_execution_runtime(config)
+    config.parallel_config.tensor_parallel_size = 2
+    with pytest.raises(ValueError, match="TP/PP"):
+        validate_gr_execution_runtime(config)
+
+
+def test_worker_graph_isolation_and_reset(config):
+    spec = resolve_beam_adapter(config)
+    assert spec is not None
+    first, second = spec.create(), spec.create()
+    assert first is not second
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.graph import DenseGraph
+
+    first.graph = DenseGraph(config)
+    parents = torch.tensor([2, 2, 0, 1])
+    first.set_parents(torch.zeros_like(parents), parents)
+    torch.testing.assert_close(first.graph.parents, parents)
+    with pytest.raises(RuntimeError, match="Prefill"):
+        second.set_parents(None, None)
+    first.reset()
+    first.reset()
+    with pytest.raises(RuntimeError, match="Prefill"):
+        first.set_parents(None, None)
+
+
+def test_backend_without_adapter_keeps_native_policy(config, monkeypatch):
+    from vllm_gr.platforms.interface import GRPlatform
+
+    class DefaultPlatform:
+        get_beam_capabilities = GRPlatform.get_beam_capabilities
+
+    platform = DefaultPlatform()
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda **kwargs: platform)
+    assert beam_capabilities(config) == BeamCapabilities()
+    with pytest.raises(ValueError, match="uniform text decoder"):
+        validate_gr_execution_runtime(config)
+
+
+def test_missing_config_does_not_probe_platform(monkeypatch):
+    def unexpected(**kwargs):
+        pytest.fail("No platform discovery outside engine construction")
+
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", unexpected)
+    assert beam_capabilities(None) == BeamCapabilities()
+
+
+def test_hybrid_cache_admission_is_opt_in(config):
+    from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
+    from vllm_gr.v1.core.sched.beam_async_scheduler import _first_prefill_cache_pins
+
+    pool = NS(num_gpu_blocks=5, get_num_free_blocks=lambda: 4)
+    manager = NS(num_kv_cache_groups=2, enable_caching=False, block_pool=pool)
+    scheduler = NS(
+        vllm_config=config,
+        kv_cache_manager=manager,
+        requests={"r": NS(num_prompt_tokens=128)},
+        running=[],
+        cache_config=NS(block_size=128),
+        scheduler_config=NS(max_num_batched_tokens=128),
+    )
+    owner = NS(request_ids=["r"], user_kv=None, max_decode_steps=3)
+    assert _first_prefill_cache_pins(scheduler, owner, None) == ()
+    pool.get_num_free_blocks = lambda: 3
+    assert _first_prefill_cache_pins(scheduler, owner, None) is None
+    pool.num_gpu_blocks = 4
+    with pytest.raises(GRAdmissionError, match="capacity"):
+        _first_prefill_cache_pins(scheduler, owner, None)
+    del config.model_config.hf_config.gr_qwen3_5_dense
+    with pytest.raises(GRAdmissionError, match="exactly one"):
+        _first_prefill_cache_pins(scheduler, owner, None)

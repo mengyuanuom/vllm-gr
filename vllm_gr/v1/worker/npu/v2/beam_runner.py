@@ -8,6 +8,7 @@ import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_gr.constraints.backend import ConstraintMetadata
+from vllm_gr.platforms.ascend.beam.base import BeamModelAdapter
 from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
@@ -50,7 +51,17 @@ def _logical_output(ids=(), *, rejected=False):
 
 
 class AscendBeamExecution:
-    def __init__(self, runner, gr_config, options, constraint_backend=None, tokenizer=None):
+    def __init__(
+        self,
+        runner,
+        gr_config,
+        options,
+        constraint_backend=None,
+        tokenizer=None,
+        *,
+        adapter: BeamModelAdapter | None = None,
+    ):
+        self.adapter = adapter
         self.runner = runner
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
@@ -190,6 +201,9 @@ class AscendBeamExecution:
                     self._active_backend = self.constraint_backend
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
                 self._prepare_session_inputs(metadata, view)
+            if self.adapter is not None:
+                logits = self.adapter.forward_stage(self, frame, metadata, view)
+            elif metadata.kind is GRStageKind.PREFILL:
                 cached_tokens = metadata.user_kv_cached_tokens
                 result = self.runner.execute_step(
                     frame,
@@ -386,20 +400,26 @@ class AscendBeamExecution:
             )
         temperatures = self._temperatures
         if self._active_backend is not None:
-            prefixes = torch.zeros(
-                (view.num_execution_rows, 3), dtype=torch.int32, device=logits.device
-            )
+            partition = self.adapter.partition if self.adapter is not None else None
+            rows = view.num_execution_rows if partition is None else partition.rows
+            prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=logits.device)
             if self.beams is not None:
-                prefixes[:, : metadata.stage_index].copy_(
-                    self.beams.sequences.reshape(view.num_execution_rows, -1).to(torch.int32)
-                )
+                sequences = self.beams.sequences.reshape(view.num_execution_rows, -1)
+                if partition is not None:
+                    sequences = partition.narrow(sequences)
+                prefixes[:, : metadata.stage_index].copy_(sequences)
+            tries = view.expand_per_request(self.trie_ids)
+            if partition is not None:
+                tries = tries[partition.start : partition.start + partition.rows]
             candidates = self._active_backend.select_for_rows(
                 logits.contiguous(),
                 ConstraintMetadata(
                     prefixes, temperatures, metadata.stage_index, view.candidate_top_k
                 ),
-                view.expand_per_request(self.trie_ids),
+                tries,
             )
+            if partition is not None:
+                candidates = partition.gather_candidates(candidates)
         elif self.sid_vocab is not None:
             candidates = select_sid_stage_candidates(
                 logits,
@@ -477,7 +497,11 @@ class AscendBeamExecution:
         return None
 
     def _advance(self, metadata, view, candidates):
-        result_width = self._xllm_result_width(metadata, view, candidates)
+        result_width = (
+            None
+            if self.adapter is not None
+            else self._xllm_result_width(metadata, view, candidates)
+        )
         if result_width is not None:
             assert self.beams is not None and self._beam_slots is not None
             return advance_beams_xllm(
@@ -500,6 +524,10 @@ class AscendBeamExecution:
             output_width=view.output_width,
             workspace=self.runner.beam_workspace,
         )
+        if self.adapter is not None:
+            if not metadata.is_last_stage:
+                self.adapter.set_parents(beams.latest_token_ids, parents)
+            return beams
         if metadata.kind is GRStageKind.DECODE and not metadata.is_last_stage:
             assert self.suffix is not None
             target = self.suffix
@@ -554,6 +582,9 @@ class AscendBeamExecution:
         return self._terminal_host_buffer, event
 
     def _terminal(self, metadata, view, output):
+        if self.adapter is not None and not self.adapter.returns_output:
+            self._release()
+            return attach_stage_receipt(output, metadata, resources_released=True)
         packed, steps = self._pack_terminal(metadata)
         # Retain the source even if enqueue/event recording fails. Explicit
         # retirement then fences the failed stage before freeing its storage.
