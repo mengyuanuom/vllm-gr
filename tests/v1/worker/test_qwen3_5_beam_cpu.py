@@ -9,7 +9,6 @@ import torch
 
 from vllm_gr.v1.worker.npu.v2.qwen3_5.beam_state import (
     reference_decode,
-    scoped_attention,
     select_parents,
 )
 
@@ -44,23 +43,38 @@ def test_duplicate_parents(shape: tuple[int, ...]) -> None:
     torch.testing.assert_close(reordered[1], state[2])
 
 
-@pytest.mark.parametrize("override", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("linear", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("fail", [False, True])  # type: ignore[misc]
-def test_scoped_attention(override: bool, fail: bool) -> None:
-    layer, other = torch.nn.Identity(), torch.nn.Identity()
-    if override:
-        layer.forward = lambda x: x + 1
-    expected = layer(3)
-    try:
-        with scoped_attention([(layer, lambda module, state, x: x + state)], 5):
-            assert layer(3) == 8
-            assert other(3) == 3
-            if fail:
-                raise ValueError("stop")
-    except ValueError as exc:
-        assert fail and str(exc) == "stop"
-    assert layer(3) == expected
-    assert ("forward" in vars(layer)) == override
+def test_attention_is_owned_by_each_beam(linear: bool, fail: bool) -> None:
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.beam_state import BeamAttention
+
+    class History:
+        def __init__(self, offset: int):
+            self.offset = offset
+
+    def compute(layer: torch.nn.Module, state: History, *args: torch.Tensor) -> torch.Tensor:
+        if fail and state.offset == 1:
+            raise ValueError("stop")
+        assert len(args) == (1 if linear else 2)
+        return layer(args[-1]) + state.offset
+
+    a, b = History(1), History(2)
+    original = torch.nn.Linear(3, 3)
+    keys = tuple(original.state_dict())
+    left, right = [BeamAttention(original, state, compute) for state in (a, b)]
+    ids = torch.arange(2)
+    x = torch.ones(2, 3)
+    args = (x,) if linear else (ids, x)
+    expected = original(x)
+    if fail:
+        with pytest.raises(ValueError, match="stop"):
+            left(*args)
+    else:
+        torch.testing.assert_close(left(*args), expected + 1)
+    torch.testing.assert_close(right(*args), expected + 2)
+    assert left.attention.weight is right.attention.weight is original.weight
+    assert "forward" not in vars(original) and tuple(original.state_dict()) == keys
+    torch.testing.assert_close(original(x), expected)
 
 
 @pytest.mark.parametrize("size", [1, 2, 4, 8])  # type: ignore[misc]

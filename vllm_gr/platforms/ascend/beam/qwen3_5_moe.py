@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Configurable head and row sharding for the Qwen3.5-35B-A3B text decoder."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -69,12 +69,19 @@ class Qwen35MoESpec:
             return cls(parallel)
         return None
 
-    def model_load_context(self):
+    @contextmanager
+    def model_load_context(self, config):
         if not self.parallel.replicated_experts:
-            return nullcontext()
-        from vllm_gr.v1.worker.npu.v2.qwen3_5.experts import replicated_layers
+            yield
+            return
+        from vllm_gr.v1.worker.npu.v2.qwen3_5.loader import local_load_config
 
-        return replicated_layers()
+        original = config.load_config
+        config.load_config = local_load_config(original)
+        try:
+            yield
+        finally:
+            config.load_config = original
 
     def create_state(self, config: Any) -> BeamStageState:
         from vllm_gr.v1.worker.npu.v2.parallel.collectives import TensorParallelContext

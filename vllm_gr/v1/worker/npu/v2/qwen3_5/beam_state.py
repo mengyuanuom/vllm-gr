@@ -3,9 +3,22 @@
 """Beam history operations shared by the Qwen3.5 attention layers."""
 
 from contextlib import contextmanager
-from functools import partial
+from weakref import proxy
 
 import torch
+
+
+class BeamAttention(torch.nn.Module):
+    """Share native parameters without changing the module or retaining a finished request."""
+
+    def __init__(self, attention, state, compute):
+        super().__init__()
+        self.attention = attention
+        self.state = proxy(state)
+        self.compute = compute
+
+    def forward(self, *args, **kwargs):
+        return self.compute(self.attention, self.state, *args, **kwargs)
 
 
 def xattention_decode_metadata(length: int, page_size: int, step: int, device: torch.device):
@@ -23,23 +36,6 @@ def xattention_decode_metadata(length: int, page_size: int, step: int, device: t
 def select_parents(state: torch.Tensor, parents: torch.Tensor) -> torch.Tensor:
     """Give siblings independent rows even when a parent occurs more than once."""
     return state.index_select(0, parents)
-
-
-@contextmanager
-def scoped_attention(layers, state):
-    """Bind only this request's layers. Restore existing instance overrides on exit."""
-    saved = []
-    try:
-        for layer, forward in layers:
-            saved.append((layer, "forward" in vars(layer), vars(layer).get("forward")))
-            layer.forward = partial(forward, layer, state)
-        yield
-    finally:
-        for layer, had_override, previous in reversed(saved):
-            if had_override:
-                layer.forward = previous
-            else:
-                del layer.forward
 
 
 def reference_decode(q, pk, pv, k, v, scale):

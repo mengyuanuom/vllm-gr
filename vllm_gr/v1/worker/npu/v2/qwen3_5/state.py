@@ -5,7 +5,7 @@
 import os
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -13,9 +13,12 @@ from vllm_gr.platforms.ascend.beam.base import BeamStagePlan
 
 from ..parallel.collectives import TensorParallelContext
 from ..parallel.partition import BeamPartition
-from .beam_state import capture_context, scoped_attention, xattention_decode_metadata
+from .beam_state import capture_context, xattention_decode_metadata
 from .layout import DENSE_08, Layout
 from .weights import GDNWeights
+
+if TYPE_CHECKING:
+    from .decoder import BeamDecoder
 
 
 class HybridState:
@@ -39,7 +42,7 @@ class HybridState:
         self.parents: torch.Tensor | None = None
         self.seen: set[str] = set()
         self.config = config
-        self.layers: tuple[tuple[Any, Any], ...] | None = None
+        self.decoder: BeamDecoder | None = None
 
     def set_parents(self, tokens, parents=None):
         if self.prefill_tokens is None:
@@ -126,24 +129,6 @@ class HybridState:
             ):
                 raise RuntimeError("Qwen3.5 SP/EP layout differs from the requested mode")
 
-    def _attention_layers(self, model):
-        from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
-        from vllm_ascend.patch.worker.patch_qwen3_5 import _GDN_PATCH_TARGET
-
-        from . import gdn, gqa
-
-        if self.tp is not None and not self.tp.policy.replicated_experts:
-            from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer
-
-            self._validate_layers(
-                [m for m in model.modules() if isinstance(m, Qwen3_5DecoderLayer)]
-            )
-        for layer in model.modules():
-            if isinstance(layer, _GDN_PATCH_TARGET):
-                yield layer, gdn.forward
-            elif isinstance(layer, Qwen3NextAttention):
-                yield layer, gqa.forward
-
     def _selected_hidden(self, hidden):
         if not self.prefill:
             return hidden
@@ -153,15 +138,12 @@ class HybridState:
     def forward_hidden(self, model, ids, positions):
         from vllm.forward_context import get_forward_context
 
-        if self.layers is None:
-            self.layers = tuple(self._attention_layers(model))
-        with capture_context(get_forward_context()), scoped_attention(self.layers, self):
-            hidden = model(
-                input_ids=ids,
-                positions=positions,
-                intermediate_tensors=None,
-                inputs_embeds=None,
-            )
+        from .decoder import BeamDecoder
+
+        if self.decoder is None:
+            self.decoder = BeamDecoder(model, self)
+        with capture_context(get_forward_context()):
+            hidden = self.decoder.run(ids, positions)
         return self._selected_hidden(hidden)
 
     @contextmanager

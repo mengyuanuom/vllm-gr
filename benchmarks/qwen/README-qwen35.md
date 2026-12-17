@@ -78,6 +78,12 @@ GQA Decode on the MoE launcher uses XAttention by default. With replicated exper
 the Decode projections. With SP enabled as well, Prefill fuses AllGather
 with the input projection.
 
+The local expert policy selects a worker-specific vLLM loader before weights
+are read. The native model owns the checkpoint keys and parameter storage.
+The Beam decoder references its norms, projections, caches and MLPs. It uses
+the Ascend decoder forward with Beam-aware attention modules, leaving the
+original model and its forward methods available for ordinary execution.
+
 ### Beam execution and shape constraints
 
 Qwen3.5 and OneRec run Prefill and every Decode through the same NPU

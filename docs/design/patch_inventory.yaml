@@ -302,15 +302,6 @@ patches:
   risk: medium
   contract: native-ascend-allocator-cleanup
   removal_condition: TorchNPU implements the native torch.accelerator DeviceAllocator contract
-- id: GR-PATCH-024
-  owner: vllm_gr/v1/worker/npu/v2/qwen3_5/experts.py
-  scope: backend
-  backend_id: ascend
-  installer: replicated_layers
-  activation: Qwen3.5 MoE Beam loading with multiple ranks and gr_replicate_experts=True
-  validator_or_test: tests/v1/beam/test_qwen35_moe_cpu.py::test_factory_restores_after_load_failure
-  process_roles: [worker]
-  removal_condition: Native per-layer replication options for experts and vocabulary layers under TP
 retired_patches:
 - id: GR-PATCH-012
   historical_target: AscendGRWorker weight-update methods and the loaded model LogitsProcessor instance

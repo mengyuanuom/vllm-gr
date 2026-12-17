@@ -53,7 +53,7 @@ class AscendGRModelRunner(NPUModelRunner):
         close_gr_attention(self)
         try:
             spec = beam.model_spec
-            with spec.model_load_context() if spec else nullcontext():
+            with spec.model_load_context(self.vllm_config) if spec else nullcontext():
                 super().load_model(*args, **kwargs)
             with set_current_vllm_config(self.vllm_config):
                 beam.initialize()

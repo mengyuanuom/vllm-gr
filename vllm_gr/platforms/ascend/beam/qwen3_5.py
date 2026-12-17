@@ -16,7 +16,7 @@ class Qwen35DenseSpec:
         supports_stage_projection=False,
     )
 
-    def model_load_context(self):
+    def model_load_context(self, config):
         return nullcontext()
 
     def matches(self, config: Any) -> bool:

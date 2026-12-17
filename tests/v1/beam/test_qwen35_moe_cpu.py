@@ -20,7 +20,6 @@ from vllm_gr.v1.worker.npu.v2.parallel import collectives
 from vllm_gr.v1.worker.npu.v2.parallel.layout import ParallelLayout
 from vllm_gr.v1.worker.npu.v2.parallel.partition import BeamPartition
 from vllm_gr.v1.worker.npu.v2.qwen3_5.beam_state import (
-    scoped_attention,
     xattention_decode_metadata,
 )
 from vllm_gr.v1.worker.npu.v2.qwen3_5.layout import DENSE_08, MOE_35B
@@ -118,17 +117,6 @@ def test_partition_and_owner(config: NS, rank: int, monkeypatch: pytest.MonkeyPa
     )
 
 
-def test_binding_is_scoped() -> None:
-    a, b = torch.nn.Identity(), torch.nn.Identity()
-    with (
-        pytest.raises(RuntimeError, match="abort"),
-        scoped_attention([(a, lambda module, state, x: state + x)], 3),
-    ):
-        assert a(1) == 4 and b(1) == 1
-        raise RuntimeError("abort")
-    assert a(1) == 1 and "forward" not in vars(a)
-
-
 def test_candidate_gather_keeps_score_bits() -> None:
     gather = Mock(side_effect=lambda x, dim: torch.cat([x] * 4, dim=dim))
     part = BeamPartition(128, NS(world_size=4, rank_in_group=0, all_gather=gather))
@@ -197,22 +185,80 @@ def test_capture_rewinds_moe_index_on_failure() -> None:
     assert vars(ctx) == before
 
 
-def test_factory_restores_after_load_failure() -> None:
-    from concurrent.futures import ThreadPoolExecutor
+@pytest.mark.parametrize("fail", [False, True])  # type: ignore[misc]
+def test_local_loader_is_scoped_to_one_config(config: NS, fail: bool) -> None:
+    from contextlib import nullcontext
+    from dataclasses import dataclass
 
-    from vllm_gr.v1.worker.npu.v2.qwen3_5.experts import _bind_factory
+    @dataclass
+    class Load:
+        load_format: str
+        model_loader_extra_config: dict[str, object]
 
-    def factory(**kwargs: object) -> dict[str, object]:
-        return kwargs
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.loader import local_load_config
 
-    module = NS(FusedMoEFactory=factory)
-    with pytest.raises(RuntimeError, match="abort"), _bind_factory(module):
-        assert module.FusedMoEFactory(hidden_size=1) == {"hidden_size": 1}
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            values = {"hidden_size": 2048, "num_experts": 256}
-            assert pool.submit(module.FusedMoEFactory, **values).result() == values
-        raise RuntimeError("abort")
-    assert module.FusedMoEFactory is factory
+    original = Load("safetensors", {"num_threads": 4})
+    config.load_config = original
+    spec = resolve_beam_model(config)
+    assert spec is not None
+    with (
+        pytest.raises(RuntimeError, match="abort") if fail else nullcontext(),
+        spec.model_load_context(config),
+    ):
+        assert config.load_config.load_format == "gr_qwen35_local"
+        assert config.load_config.model_loader_extra_config["options"] == {"num_threads": 4}
+        assert original.load_format == "safetensors"
+        if fail:
+            raise RuntimeError("abort")
+    assert config.load_config is original
+    with pytest.raises(ValueError, match="weight format"):
+        local_load_config(Load("unknown", {}))
+
+
+@pytest.mark.parametrize("invalid", [False, True])  # type: ignore[misc]
+def test_local_expert_dispatch_keeps_order_and_releases_shards(
+    monkeypatch: pytest.MonkeyPatch, invalid: bool
+) -> None:
+    from contextlib import nullcontext
+    from weakref import ref
+
+    from vllm_gr.v1.worker.npu.v2.qwen3_5 import experts
+
+    class Runner:
+        def __init__(self, name: str):
+            self.layer_name = name
+
+    names = ["layers.0.mlp.experts", "layers.1.mlp.experts"]
+    initial = {name: Runner(name) for name in names}
+    old = [ref(value) for value in initial.values()]
+    original = NS(static_forward_context=initial, static_all_moe_layers=names.copy())
+    local = NS(compilation_config=NS(static_forward_context={}))
+    layers = [NS(mlp=NS(experts=value)) for value in initial.values()]
+    lm = NS(model=NS(layers=layers), moe_layers=list(initial.values()), config=NS())
+    model = NS(language_model=lm, moe_layers=list(initial.values()))
+
+    def build(mlp: NS, config: NS, prefix: str) -> tuple[object, Runner]:
+        name = prefix + ".experts"
+        if name == names[1]:
+            assert old[0]() is None
+        runner = Runner(name)
+        if not invalid:
+            local.compilation_config.static_forward_context[name] = runner
+        return object(), runner
+
+    monkeypatch.setattr("vllm.config.set_current_vllm_config", lambda _: nullcontext())
+    monkeypatch.setattr(experts, "local_experts", build)
+    if invalid:
+        with pytest.raises(RuntimeError, match="Missing replicated"):
+            experts.install_local_experts(model, original, local)
+        assert original.static_forward_context[names[0]] is old[0]()
+        return
+    experts.install_local_experts(model, original, local)
+    assert all(previous() is None for previous in old)
+    assert original.static_all_moe_layers == names
+    for i, name in enumerate(names):
+        assert layers[i].mlp.experts is lm.moe_layers[i] is model.moe_layers[i]
+        assert original.static_forward_context[name] is lm.moe_layers[i]
 
 
 def test_replicated_moe_preserves_rank_local_rows(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -242,63 +288,44 @@ def test_replicated_moe_preserves_rank_local_rows(monkeypatch: pytest.MonkeyPatc
         runner.moe_config = config
         return runner
 
-    module = NS(FusedMoEFactory=factory)
+    shared = NS(gate_up_proj=NS(tp_size=1), down_proj=NS(tp_size=1))
+    create_mlp = Mock(return_value=shared)
+    module = NS(FusedMoEFactory=factory, Qwen3NextMLP=create_mlp)
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.models.qwen3_next", module)
+    mlp = NS(
+        gate=object(),
+        shared_expert_gate=object(),
+        is_sequence_parallel=False,
+        is_fused_shared_expert_enabled=False,
+        enable_eplb=False,
+    )
+    text = NS(
+        hidden_size=2048,
+        num_experts=256,
+        num_experts_per_tok=8,
+        shared_expert_intermediate_size=512,
+        moe_intermediate_size=512,
+        hidden_act="silu",
+    )
     experts._local_runner_cls.cache_clear()
     try:
-        with experts._bind_factory(module):
-
-            def build() -> Runner:
-                local = module.FusedMoEFactory(
-                    hidden_size=2048,
-                    num_experts=256,
-                    top_k=8,
-                    renormalize=True,
-                    shared_experts=shared,
-                )
-                assert isinstance(local, Runner)
-                return local
-
-            shared = NS(gate_up_proj=NS(tp_size=1), down_proj=NS(tp_size=1))
-            runner = build()
-            states = torch.arange(12).reshape(3, 4)
-            assert runner._maybe_reduce_final_output(states, None) is states
-            assert torch.equal(runner._maybe_reduce_final_output(states, 3, False), states[:, :3])
-            shared.down_proj.tp_size = 4
-            with pytest.raises(ValueError, match="shared expert projections"):
-                build()
-            shared.down_proj.tp_size = 1
-            config.ep_size = 2
-            with pytest.raises(ValueError, match="replicated experts"):
-                build()
+        proj, runner = experts.local_experts(mlp, text, "layers.2.mlp")
+        assert proj is shared
+        assert create_mlp.call_args.kwargs["disable_tp"] is True
+        assert create_mlp.call_args.kwargs["prefix"] == "layers.2.mlp.local_mlp"
+        states = torch.arange(12).reshape(3, 4)
+        assert runner._maybe_reduce_final_output(states, None) is states
+        assert torch.equal(runner._maybe_reduce_final_output(states, 3, False), states[:, :3])
+        shared.down_proj.tp_size = 4
+        with pytest.raises(ValueError, match="shared expert projections"):
+            experts.local_experts(mlp, text, "layers.2.mlp")
+        shared.down_proj.tp_size = 1
+        config.ep_size = 2
+        with pytest.raises(ValueError, match="replicated experts"):
+            experts.local_experts(mlp, text, "layers.2.mlp")
     finally:
         experts._local_runner_cls.cache_clear()
-    assert module.FusedMoEFactory is factory
-
-
-def test_replicated_layers_are_scoped_to_loading_thread() -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
-    from vllm_gr.v1.worker.npu.v2.qwen3_5.experts import _replicate
-
-    def create(**kwargs: object) -> dict[str, object]:
-        return kwargs
-
-    module = NS(MLP=create, Head=create)
-    with (
-        pytest.raises(RuntimeError, match="abort"),
-        _replicate(module, "MLP", shared_only=True),
-        _replicate(module, "Head"),
-    ):
-        assert module.Head() == {"disable_tp": True}
-        assert module.MLP(prefix="mlp") == {"prefix": "mlp"}
-        assert module.MLP(prefix="mlp.shared_expert") == {
-            "disable_tp": True,
-            "prefix": "mlp.local_mlp",
-        }
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            assert pool.submit(module.Head).result() == {}
-        raise RuntimeError("abort")
-    assert module.MLP is module.Head is create
+    assert module.FusedMoEFactory is factory and module.Qwen3NextMLP is create_mlp
 
 
 @pytest.mark.parametrize("rank", [-1, 4])  # type: ignore[misc]
@@ -357,7 +384,7 @@ def test_decoder_parallel_contract(
     spec = resolve_beam_model(config)
     group = NS(world_size=size, rank_in_group=size - 1)
     monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: group))
-    with spec.model_load_context():
+    with spec.model_load_context(config):
         graph = spec.create_state(config)
     assert not graph.tp.policy.replicated_experts
     assert graph.tp.policy.flashcomm is sp

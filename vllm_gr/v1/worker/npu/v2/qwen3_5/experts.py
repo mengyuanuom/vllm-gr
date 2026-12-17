@@ -1,53 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Bind replicated Qwen3.5 experts only while constructing the worker model."""
+"""Build rank-local Qwen3.5 modules before the native loader reads weights."""
 
-from contextlib import contextmanager
-from functools import cache, wraps
-from threading import RLock, get_ident
-
-_FACTORY_LOCK = RLock()
-
-
-@contextmanager
-def replicated_layers():
-    """Keep SP-local token rows independent through embedding, MoE and logits."""
-    from vllm.model_executor.models import qwen3_5, qwen3_next
-
-    with (
-        _FACTORY_LOCK,
-        _replicate(qwen3_5, "VocabParallelEmbedding"),
-        _replicate(qwen3_5, "ParallelLMHead"),
-        _replicate(qwen3_next, "Qwen3NextMLP", shared_only=True),
-        _bind_factory(qwen3_next),
-    ):
-        yield
-
-
-@contextmanager
-def _replicate(module, name, *, shared_only=False):
-    owner = get_ident()
-    original = getattr(module, name)
-
-    @wraps(original)
-    def create(*args, **kwargs):
-        if get_ident() == owner and (
-            not shared_only or kwargs.get("prefix", "").endswith(".shared_expert")
-        ):
-            kwargs["disable_tp"] = True
-            if shared_only:
-                # Ascend 0.34 ignores disable_tp for shared_expert prefixes
-                # unless EP is enabled. Use the ordinary local linear policy.
-                # The module attribute and checkpoint key remain shared_expert.
-                parent = kwargs["prefix"].removesuffix(".shared_expert")
-                kwargs["prefix"] = f"{parent}.local_mlp"
-        return original(*args, **kwargs)
-
-    setattr(module, name, create)
-    try:
-        yield
-    finally:
-        setattr(module, name, original)
+from functools import cache
 
 
 @cache
@@ -65,47 +20,107 @@ def _local_runner_cls():
     return LocalMoERunner
 
 
-@contextmanager
-def _bind_factory(module):
-    owner = get_ident()
-    original = module.FusedMoEFactory
+def local_experts(mlp, config, prefix):
+    from vllm.model_executor.models.qwen3_next import FusedMoEFactory, Qwen3NextMLP
+    from vllm_ascend.ops.fused_moe.router.router_factory import (
+        create_ascend_fused_moe_router,
+    )
 
-    def local_factory(*args, **kwargs):
-        if get_ident() != owner:
-            return original(*args, **kwargs)
-        if kwargs.get("hidden_size") == 2048 and kwargs.get("num_experts") == 256:
-            from vllm_ascend.ops.fused_moe.router.router_factory import (
-                create_ascend_fused_moe_router,
-            )
+    if mlp.is_fused_shared_expert_enabled or mlp.enable_eplb or mlp.is_sequence_parallel:
+        raise ValueError("Replicated experts require independent shared experts and local rows")
+    # Ascend 0.34 assigns TP to a shared_expert prefix even with disable_tp.
+    # Select its local linear policy. The checkpoint attribute stays shared_expert.
+    shared = Qwen3NextMLP(
+        hidden_size=config.hidden_size,
+        intermediate_size=config.shared_expert_intermediate_size,
+        hidden_act=config.hidden_act,
+        reduce_results=False,
+        expert_gate=mlp.shared_expert_gate,
+        disable_tp=True,
+        prefix=f"{prefix}.local_mlp",
+    )
+    if any(proj.tp_size != 1 for proj in (shared.gate_up_proj, shared.down_proj)):
+        raise ValueError("Expected both shared expert projections to be replicated")
+    normalize = getattr(config, "norm_topk_prob", True)
+    router = create_ascend_fused_moe_router(
+        top_k=config.num_experts_per_tok,
+        global_num_experts=config.num_experts,
+        renormalize=normalize,
+        num_logical_experts=config.num_experts,
+    )
+    runner = FusedMoEFactory(
+        gate=mlp.gate,
+        shared_experts=shared,
+        shared_expert_prefix=f"{prefix}.shared_expert",
+        hidden_size=config.hidden_size,
+        intermediate_size=config.moe_intermediate_size,
+        num_experts=config.num_experts,
+        top_k=config.num_experts_per_tok,
+        renormalize=normalize,
+        prefix=f"{prefix}.experts",
+        tp_size=1,
+        reduce_results=False,
+        runner_cls=_local_runner_cls(),
+        router=router,
+    )
+    moe = runner.moe_config
+    if moe.tp_size != 1 or moe.ep_size != 1 or not moe.skip_final_all_reduce:
+        raise ValueError("Expected replicated experts without TP or EP reduction")
+    return shared, runner
 
-            if kwargs.get("fuse_shared_experts") or kwargs.get("enable_eplb"):
-                raise ValueError(
-                    "Replicated experts require an independent shared branch and no EPLB"
-                )
-            shared = kwargs.get("shared_experts")
-            if shared is None or any(
-                proj.tp_size != 1 for proj in (shared.gate_up_proj, shared.down_proj)
+
+def replicate_text_layers(model, vllm_config, prefix):
+    """Keep native attention, gates and checkpoint names on this new model."""
+    from copy import copy
+
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
+
+    lm = model.language_model
+    config = lm.config
+    lm.model.embed_tokens = VocabParallelEmbedding(
+        config.vocab_size, config.hidden_size, disable_tp=True
+    )
+    lm.lm_head = ParallelLMHead(
+        config.vocab_size,
+        config.hidden_size,
+        disable_tp=True,
+        prefix=f"{prefix}.language_model.lm_head".lstrip("."),
+    )
+    if config.tie_word_embeddings:
+        lm.lm_head = lm.lm_head.tie_weights(lm.model.embed_tokens)
+
+    # vLLM registers each MoE runner by prefix at construction. Build the
+    # replacements in a private registry and retain the native dispatch order.
+    original = vllm_config.compilation_config
+    local = copy(vllm_config)
+    local.compilation_config = copy(original)
+    local.compilation_config.static_forward_context = {}
+    local.compilation_config.static_all_moe_layers = []
+    install_local_experts(model, original, local)
+
+
+def install_local_experts(model, original, local):
+    """Publish completed layers in order and immediately release their unloaded shards."""
+    from vllm.config import set_current_vllm_config
+
+    lm = model.language_model
+    with set_current_vllm_config(local):
+        for index, layer in enumerate(lm.model.layers):
+            mlp = layer.mlp
+            name = mlp.experts.layer_name
+            if (
+                not name.endswith(".experts")
+                or original.static_forward_context.get(name) is not mlp.experts
+                or lm.moe_layers[index] is not mlp.experts
+                or model.moe_layers[index] is not mlp.experts
             ):
-                raise ValueError("Expected both shared expert projections to be replicated")
-            kwargs["runner_cls"] = _local_runner_cls()
-            kwargs["tp_size"] = 1
-            kwargs["reduce_results"] = False
-            kwargs["router"] = create_ascend_fused_moe_router(
-                top_k=kwargs["top_k"],
-                global_num_experts=kwargs["num_experts"],
-                renormalize=kwargs["renormalize"],
-                num_logical_experts=kwargs["num_experts"],
-            )
-            runner = original(*args, **kwargs)
-            config = runner.moe_config
-            if config.tp_size != 1 or config.ep_size != 1 or not config.skip_final_all_reduce:
-                raise ValueError("Expected replicated experts without TP or EP reduction")
-            return runner
-
-        return original(*args, **kwargs)
-
-    module.FusedMoEFactory = local_factory
-    try:
-        yield
-    finally:
-        module.FusedMoEFactory = original
+                raise RuntimeError(f"Unexpected Qwen3.5 expert binding for {name}")
+            shared, runner = local_experts(mlp, lm.config, name.removesuffix(".experts"))
+            if local.compilation_config.static_forward_context.get(name) is not runner:
+                raise RuntimeError(f"Missing replicated MoE dispatch for {name}")
+            mlp.shared_expert, mlp.experts = shared, runner
+            lm.moe_layers[index] = model.moe_layers[index] = runner
+            original.static_forward_context[name] = runner
