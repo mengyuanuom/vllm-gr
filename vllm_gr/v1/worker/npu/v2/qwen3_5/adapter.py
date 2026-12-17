@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Qwen3.5 hybrid model graphs under the v0.34 Ascend V2 Beam protocol."""
+"""Qwen3.5 hybrid model state under the v0.34 Ascend V2 Beam protocol."""
+
+from contextlib import contextmanager
 
 from vllm_gr.platforms.ascend.beam.base import BeamStageInputs
 
@@ -8,7 +10,7 @@ from .layout import DENSE_08
 
 
 class Qwen35Adapter:
-    """Own one graph bank per Beam execution, never across workers."""
+    """Bind per-worker history to the common Beam execution path."""
 
     @property
     def partition(self):
@@ -18,24 +20,25 @@ class Qwen35Adapter:
     def returns_output(self):
         return True
 
-    def _create_graph(self, config):
-        from .graph import HybridGraph
+    def _create_state(self, config):
+        from .state import HybridState
 
-        return HybridGraph(config, self.layout)
+        return HybridState(config, self.layout)
 
     def __init__(self, layout=DENSE_08):
         self.layout = layout
-        self.graph = None
+        self.state = None
 
     def reset(self) -> None:
-        self.graph = None
+        self.state = None
 
     def set_parents(self, tokens, parents) -> None:
-        if self.graph is None:
+        if self.state is None:
             raise RuntimeError("Beam parents require a completed Prefill")
-        self.graph.set_parents(tokens, parents)
+        self.state.set_parents(tokens, parents)
 
-    def forward_stage(self, model, config, stage: BeamStageInputs):
+    @contextmanager
+    def prepare_stage(self, config, stage: BeamStageInputs):
         view = stage.view
         if view.batch_size != 1 or not stage.constrained:
             raise ValueError("Qwen3.5 requires one constrained request")
@@ -47,9 +50,9 @@ class Qwen35Adapter:
             or any(w != view.beam_width for w in view.dynamic_beam_widths or ())
         ):
             raise ValueError("Qwen3.5 requires a fixed Beam width and matching candidate width")
-        if self.graph is None:
+        if self.state is None:
             if view.kind != "prefill":
                 raise RuntimeError("Decode requires a completed Prefill")
-            self.graph = self._create_graph(config)
-        with self.graph.forward(view, stage.is_last):
-            return self.graph.run(model, stage.input_ids, stage.positions)
+            self.state = self._create_state(config)
+        with self.state.forward(view, stage.is_last):
+            yield self.state.plan(stage)

@@ -55,9 +55,10 @@ def main():
         "max_top_k": 128,
         "digests": {"artifact": m["artifact_digest"], "tokenizer": m["tokenizer_digest"]},
     }
+    eager = os.environ.get("GR_QWEN3_5_EAGER") == "1"
     gr = {
-        "beam_graph_enabled": False,
-        "prefill_graph_enabled": False,
+        "beam_graph_enabled": not eager,
+        "prefill_graph_enabled": not eager,
         "worker_decision": True,
         "beam_width": [128] * 3,
         "candidate_width": [128] * 3,

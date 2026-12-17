@@ -98,8 +98,8 @@ def test_partition_and_owner(config: NS, rank: int, monkeypatch: pytest.MonkeyPa
     monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: tp))
     spec = resolve_beam_adapter(config)
     adapter = spec.create()
-    graph = adapter._create_graph(config)
-    adapter.graph = graph
+    graph = adapter._create_state(config)
+    adapter.state = graph
     graph.prefill = False
     graph.total_rows = 128
     graph._configure_rows()
@@ -110,7 +110,7 @@ def test_partition_and_owner(config: NS, rank: int, monkeypatch: pytest.MonkeyPa
         adapter.partition.narrow(torch.arange(128)), torch.arange(32) + rank * 32
     )
     adapter.reset()
-    assert adapter.graph is None
+    assert adapter.state is None
 
 
 def test_binding_is_scoped() -> None:
@@ -354,8 +354,8 @@ def test_native_parallel_contract(
     monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: group))
     with spec.model_load_context():
         adapter = spec.create()
-    graph = adapter._create_graph(config)
-    adapter.graph = graph
+    graph = adapter._create_state(config)
+    adapter.state = graph
     assert graph.projections is NativeProjections
     assert not adapter.returns_output
     for prompt, count in [(True, 10240), (False, 128)]:

@@ -60,8 +60,8 @@ def main():
         "digests": {"artifact": m["artifact_digest"], "tokenizer": m["tokenizer_digest"]},
     }
     gr = {
-        "beam_graph_enabled": False,
-        "prefill_graph_enabled": False,
+        "beam_graph_enabled": True,
+        "prefill_graph_enabled": True,
         "worker_decision": True,
         "beam_width": [width] * 3,
         "candidate_width": [width] * 3,
@@ -123,6 +123,9 @@ def main():
             statistics.median(times),
             statistics.quantiles(times, n=100, method="inclusive")[94],
         )
+        stats = llm.llm_engine.collective_rpc("get_gr_beam_graph_runtime_stats")
+        for rank, report in enumerate(stats):
+            print("Q35_GRAPH", rank, json.dumps(report, sort_keys=True))
 
 
 if __name__ == "__main__":

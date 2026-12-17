@@ -100,11 +100,22 @@ vendor parallel linears and decoder own these operations.
 
 Both Qwen adapters use the OneRec GR dispatch, constraint backend, Beam
 advance and terminal output. The NPU worker prepares stage inputs and
-projects the selected hidden rows. Only the adapter owns hybrid attention,
-its parent-indexed GDN and GQA history, and model graph capture. This path
-does not use OneRec's paged suffix reorder or xLLM Beam decision kernel.
-Single-device and sharded models share one graph implementation. A change
-to the prompt length, fixed width or attention mode replaces the capture set.
+projects the selected hidden rows. The adapter binds hybrid attention and
+parent-indexed GDN and GQA history. This path does not use OneRec's paged
+suffix reorder or xLLM Beam decision kernel.
+
+The worker's AscendGraphManager owns warmup, ACL capture, static inputs,
+replay and teardown for both paged Beam and hybrid models. Paged Beam uses
+startup capture. Hybrid graphs are captured in order on the first real
+request because Decode reads its predecessors' device addresses. The worker
+copies new parent indices into stable buffers on every Decode. Changing the
+prompt length, fixed width or attention mode invalidates the whole set.
+Weight or cache replacement also releases all three graphs.
+
+The examples use the GR Prefill and Beam graph flags. Enable both for
+graph execution or disable both for eager forwards. Decode graph replay
+requires a captured Prefill. LM head, constraints and Beam selection remain
+outside the model graphs.
 
 The MoE driver defaults to one cold request, 10,240 input tokens (including
 the SID begin token), fixed Beam128 and three SID selections. Set
@@ -121,4 +132,7 @@ number of validated layers on each rank. The first ACL graph replay of each
 stage is logged at INFO. Its local row count is the model input size. Native
 SP splits rows *inside* the model, so all 128 Decode rows appear at its
 boundary. The replicated SP path splits them before model entry. Enable
-debug logging to inspect subsequent replays.
+debug logging to inspect subsequent replays. After timing, the MoE driver
+prints one `Q35_GRAPH` report per worker. With five warmups and 30 timed calls,
+expect 35 replays for each of stages 0, 1 and 2, and 60 timed Decode replays
+per worker (70 including warmup).

@@ -158,8 +158,10 @@ class AscendBeamRuntime:
                 rows, candidate_vocab, candidates, self.device
             )
 
-        if not model.enforce_eager and not self.capabilities.manages_own_graph:
-            self.graph_manager = AscendGraphManager(self, gr, options)
+        if not model.enforce_eager:
+            self.graph_manager = AscendGraphManager(
+                self, gr, options, staged=self.beam_execution.adapter is not None
+            )
 
     @torch.inference_mode()
     def warmup_beam_advance(self) -> None:
@@ -253,10 +255,10 @@ class AscendBeamRuntime:
         self.kv_cache = BeamKVCache(config, caches, physical_blocks)
 
     def release_cache(self):
-        if self.beam_execution is not None and self.beam_execution.adapter is not None:
-            self.beam_execution.adapter.reset()
         if self.graph_manager is not None:
             self.graph_manager.close()
+        if self.beam_execution is not None and self.beam_execution.adapter is not None:
+            self.beam_execution.adapter.reset()
         self.kv_cache = None
 
     def reserved_memory_bytes(self) -> int:
@@ -430,7 +432,14 @@ class AscendBeamRuntime:
             aclgraph_runtime_mode=CUDAGraphMode.NONE,
             skip_compiled=True,
         ):
-            hidden = adapter.forward_stage(model, self.vllm_config, stage)
+            with adapter.prepare_stage(self.vllm_config, stage) as plan:
+                graph = self.graph_manager
+                hidden = (
+                    graph.replay(plan.ids, stage.positions, plan) if graph is not None else None
+                )
+                if hidden is None:
+                    plan.state.bind(stage.positions, plan.parents)
+                    hidden = plan.state.forward_hidden(model, plan.ids, stage.positions)
             logits = self._project_logits(hidden, logits_projection)
         partition = adapter.partition
         rows = stage.view.num_execution_rows if partition is None else partition.rows

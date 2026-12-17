@@ -251,7 +251,7 @@ def test_hybrid_and_paged_beam_share_search(
     from vllm_ascend import ascend_forward_context
 
     from vllm_gr.constraints.backend import ConstraintOutput
-    from vllm_gr.platforms.ascend.beam.base import BeamStageInputs
+    from vllm_gr.platforms.ascend.beam.base import BeamStageInputs, BeamStagePlan
     from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
     from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
     from vllm_gr.v1.worker.npu.v2.qwen3_5.adapter import Qwen35Adapter
@@ -271,19 +271,21 @@ def test_hybrid_and_paged_beam_share_search(
     stages: list[BeamStageInputs] = []
     adapter = Qwen35Adapter()
     parents: list[torch.Tensor] = []
-    graph = SimpleNamespace(
+
+    def plan(stage: BeamStageInputs) -> BeamStagePlan:
+        stages.append(stage)
+        return BeamStagePlan(stage.view, stage.input_ids, None, "reference", state)
+
+    state = SimpleNamespace(
         forward=lambda *_: nullcontext(),
-        run=lambda model, ids, pos: ids[-1:, None] if ids.numel() == length else ids[:, None],
+        plan=plan,
+        bind=Mock(),
+        forward_hidden=lambda model, ids, pos: ids[-1:, None]
+        if ids.numel() == length
+        else ids[:, None],
         set_parents=lambda tokens, indices: parents.append(indices.clone()),
     )
-    monkeypatch.setattr(adapter, "_create_graph", lambda _: graph)
-    original = adapter.forward_stage
-
-    def record(model: Any, cfg: Any, stage: BeamStageInputs) -> torch.Tensor:
-        stages.append(stage)
-        return original(model, cfg, stage)
-
-    monkeypatch.setattr(adapter, "forward_stage", record)
+    monkeypatch.setattr(adapter, "_create_state", lambda _: state)
 
     def select(logits: torch.Tensor, meta: Any, tries: Any) -> ConstraintOutput:
         assert meta.top_k == width
@@ -360,3 +362,98 @@ def test_hybrid_and_paged_beam_share_search(
         list(range(3 * width**2, 3 * width**2 + width)),
     ]
     assert len(parents) == 2 and not any(t.any() for t in parents)
+
+
+@torch.inference_mode()
+def test_dependent_graphs_bind_parents_reuse_and_invalidate() -> None:
+    """Replay real ACL graphs across two requests with different parent indices."""
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU is unavailable")
+
+    from vllm_gr.platforms.ascend.beam.base import BeamStagePlan
+    from vllm_gr.v1.worker.npu.v2.acl_graph import AscendGraphManager
+
+    device = torch.device("npu")
+    config = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(max_model_len=512),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),
+    )
+    gr = GRConfig(beam_max_width=4)
+    gr.write_to_vllm_config(config)
+    runner = SimpleNamespace(
+        vllm_config=config,
+        device=device,
+        kv_cache=None,
+        get_model=lambda: None,
+        synchronize=lambda: torch.npu.synchronize(device),
+    )
+    manager = AscendGraphManager(runner, gr, {}, staged=True)
+    assert not manager.capture_startup() and manager.extra_blocks == 0
+
+    class History:
+        rank = 0
+        parents: torch.Tensor | None = None
+        value: torch.Tensor | None = None
+
+        def bind(self, positions: torch.Tensor, parents: torch.Tensor | None) -> None:
+            self.parents = parents
+
+        def forward_hidden(
+            self, model: Any, ids: torch.Tensor, positions: torch.Tensor
+        ) -> torch.Tensor:
+            x = ids + positions
+            if self.parents is not None:
+                assert self.value is not None
+                x = x + self.value.index_select(0, self.parents)
+            self.value = x
+            return x
+
+        def snapshot(self) -> torch.Tensor | None:
+            return self.value
+
+        def restore(self, history: Any) -> None:
+            self.value = history
+
+    state = History()
+
+    def run(step: int, ids: list[int], parents: list[int] | None, length: int = 4) -> list[int]:
+        view: Any = SimpleNamespace(
+            batch_size=1,
+            num_prompt_tokens_by_request=(length,),
+            stage_index=step,
+            beam_width=4,
+        )
+        tokens = torch.tensor(ids, device=device, dtype=torch.int32)
+        indices = torch.tensor(parents, device=device) if parents is not None else None
+        plan = BeamStagePlan(view, tokens, indices, "test", state)
+        output = manager.replay(tokens, torch.full_like(tokens, step), plan)
+        return list(output.tolist())
+
+    try:
+        with pytest.raises(RuntimeError, match="preceding"):
+            run(1, [1] * 4, [0] * 4)
+        for i in range(2):
+            prompt = [10 + i, 20 + i, 30 + i, 40 + i]
+            assert run(0, prompt, None) == prompt
+            if i:
+                with pytest.raises(RuntimeError, match="preceding"):
+                    run(2, [1] * 4, [0] * 4)
+                with pytest.raises(RuntimeError, match="parent indices"):
+                    run(1, [1] * 4, None)
+            one = run(1, [1, 2, 3, 4], [i] * 4)
+            assert one == [prompt[i] + j for j in (2, 3, 4, 5)]
+            parents = [3, 3, 0, i]
+            assert run(2, [i] * 4, parents) == [one[j] + 2 + i for j in parents]
+            if i == 0:
+                captured = dict(manager.stages)
+        assert all(manager.stages[k] is entry for k, entry in captured.items())
+        assert manager.status()["stage_replays"] == {0: 2, 1: 2, 2: 2}
+        assert manager.status()["replays"]["decode"] == 4
+        assert run(0, [7] * 8, None, 8) == [7] * 8
+        assert manager.status()["stage_graphs"] == [0]
+        assert manager.status()["decode_shapes"] == []
+    finally:
+        manager.close()
+    assert manager.status()["mode"] == "eager"

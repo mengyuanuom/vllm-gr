@@ -66,15 +66,15 @@ def test_scoped_attention(override: bool, fail: bool) -> None:
 @pytest.mark.parametrize("size", [1, 2, 4, 8])  # type: ignore[misc]
 @pytest.mark.parametrize("split", [False, True])  # type: ignore[misc]
 def test_graph_stage_ownership(size: int, split: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.v1.worker.npu.v2.qwen3_5.graph import HybridGraph
-    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.graph import ShardedGraph
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.state import HybridState
+    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.state import ShardedState
 
     if size == 1:
-        graph = HybridGraph(None)
+        graph = HybridState(None)
     else:
         group = SimpleNamespace(world_size=size, rank_in_group=size - 1)
         monkeypatch.setattr("vllm.distributed.get_tp_group", lambda: group)
-        graph = ShardedGraph(None, size, split)
+        graph = ShardedState(None, size, split)
     graph.expected_layers = (0, 0, 0)
     monkeypatch.setenv(graph.xattention_flag, "1")
     factor = size if split else 1
@@ -98,15 +98,13 @@ def test_graph_stage_ownership(size: int, split: bool, monkeypatch: pytest.Monke
                     assert graph.partition is None
                     monkeypatch.setattr(graph, "gather", lambda row: torch.arange(size).view(-1, 1))
                     assert graph._selected_hidden(torch.zeros(3, 1)).item() == size - 1
-            graph.prefill_tokens = 10240
         graph.set_parents(torch.zeros(128, dtype=torch.long))
-    graph.entries[0] = object()
     view.kind, view.stage_index = "prefill", 0
     with graph.forward(view, False):
-        assert 0 in graph.entries and graph.parents is None
+        assert graph.parents is None
     view.num_prompt_tokens_by_request = (1024,)
     with graph.forward(view, False):
-        assert not graph.entries and graph.total_rows == 1024
+        assert graph.prefill_tokens == graph.total_rows == 1024
     view.num_prompt_tokens_by_request = (1023,)
     with pytest.raises(ValueError, match="page-aligned"), graph.forward(view, False):
         pass

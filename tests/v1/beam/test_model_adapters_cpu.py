@@ -73,7 +73,7 @@ def test_unsupported_config_keeps_native_checks(config: NS, path: str, value: ob
 def test_adapter_does_not_relax_other_checks(config: NS) -> None:
     validate_gr_execution_runtime(config)
     caps = beam_capabilities(config)
-    assert caps.supports_hybrid_text and caps.supports_hybrid_cache and caps.manages_own_graph
+    assert caps.supports_hybrid_text and caps.supports_hybrid_cache
     assert not caps.requires_beam_kv_allocation and not caps.supports_stage_projection
     config.model_config.quantization = "fp8"
     with pytest.raises(ValueError, match="quantization"):
@@ -83,17 +83,17 @@ def test_adapter_does_not_relax_other_checks(config: NS) -> None:
         validate_gr_execution_runtime(config)
 
 
-def test_worker_graph_isolation_and_reset(config: NS) -> None:
+def test_worker_history_isolation_and_reset(config: NS) -> None:
     spec = resolve_beam_adapter(config)
     assert spec is not None
     first, second = spec.create(), spec.create()
     assert first is not second
-    from vllm_gr.v1.worker.npu.v2.qwen3_5.graph import HybridGraph
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.state import HybridState
 
-    first.graph = HybridGraph(config)
+    first.state = HybridState(config)
     parents = torch.tensor([2, 2, 0, 1])
     first.set_parents(torch.zeros_like(parents), parents)
-    torch.testing.assert_close(first.graph.parents, parents)
+    torch.testing.assert_close(first.state.parents, parents)
     with pytest.raises(RuntimeError, match="Prefill"):
         second.set_parents(None, None)
     first.reset()

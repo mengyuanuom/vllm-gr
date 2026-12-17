@@ -13,7 +13,6 @@ class Qwen35DenseSpec:
         supports_hybrid_text=True,
         supports_hybrid_cache=True,
         requires_beam_kv_allocation=False,
-        manages_own_graph=True,
         supports_stage_projection=False,
     )
 

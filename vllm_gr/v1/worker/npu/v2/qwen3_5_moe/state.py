@@ -8,14 +8,14 @@ from vllm_gr.logger import init_logger
 
 from ..parallel.layout import ParallelLayout
 from ..parallel.partition import BeamPartition
-from ..qwen3_5.graph import HybridGraph
 from ..qwen3_5.layout import MOE_35B
+from ..qwen3_5.state import HybridState
 from .projections import NativeProjections, ReplicatedProjections
 
 logger = init_logger(__name__)
 
 
-class TPGraph(HybridGraph):
+class TPState(HybridState):
     """Share GDN and GQA histories independently of the collective owner."""
 
     xattention_flag = "VLLM_GR_QWEN35_XATTENTION"
@@ -39,7 +39,7 @@ class TPGraph(HybridGraph):
         return gdn.forward, gqa.forward
 
 
-class NativeGraph(TPGraph):
+class NativeState(TPState):
     """Pass full rows at the model boundary. Ascend owns all TP/SP/EP operations."""
 
     projections = NativeProjections
@@ -75,7 +75,7 @@ class NativeGraph(TPGraph):
         )
 
 
-class ShardedGraph(TPGraph):
+class ShardedState(TPState):
     """Keep rows local through the replicated experts, LM head and constraints."""
 
     projections = ReplicatedProjections

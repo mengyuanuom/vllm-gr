@@ -206,11 +206,11 @@ class AscendGRModelRunner(NPUModelRunner):
         graph = self._gr_ascend_beam.graph_manager
         if execution is not None:
             execution.assert_drained()
-            if execution.adapter is not None:
-                execution.adapter.reset()
         self._gr_ready = False
         if graph is not None:
             graph.close()
+        if execution is not None and execution.adapter is not None:
+            execution.adapter.reset()
 
     def finish_gr_weight_update(self) -> None:
         execution = self._gr_ascend_beam.beam_execution
