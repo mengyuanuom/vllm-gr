@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Host checks for the NPU MoE adapter without a vendor runtime."""
+"""Host checks for the NPU MoE policy without a vendor runtime."""
 
 import os
 import subprocess
@@ -14,7 +14,7 @@ import torch
 
 from vllm_gr.config.execution import validate_gr_execution_runtime
 from vllm_gr.platforms.ascend.beam.parallel import MoEParallelPolicy
-from vllm_gr.platforms.ascend.beam.registry import resolve_beam_adapter
+from vllm_gr.platforms.ascend.beam.registry import resolve_beam_model
 from vllm_gr.v1.beam.capabilities import BeamCapabilities
 from vllm_gr.v1.worker.npu.v2.parallel import collectives
 from vllm_gr.v1.worker.npu.v2.parallel.layout import ParallelLayout
@@ -30,7 +30,7 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 @pytest.fixture  # type: ignore[misc]
 def config(monkeypatch: pytest.MonkeyPatch) -> NS:
     def capabilities(config: NS) -> BeamCapabilities | None:
-        spec = resolve_beam_adapter(config)
+        spec = resolve_beam_model(config)
         return spec.capabilities if spec else None
 
     platform = NS(get_beam_capabilities=capabilities)
@@ -86,7 +86,7 @@ def test_reject_incompatible_config(config: NS, path: str, value: object) -> Non
     for key in keys:
         obj = getattr(obj, key)
     setattr(obj, attr, value)
-    assert resolve_beam_adapter(config) is None
+    assert resolve_beam_model(config) is None
     with pytest.raises(ValueError):
         validate_gr_execution_runtime(config)
 
@@ -94,7 +94,7 @@ def test_reject_incompatible_config(config: NS, path: str, value: object) -> Non
 def test_reject_borrowed_pcp_group(config: NS) -> None:
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.prefill_context_parallel_size = 4
-    assert resolve_beam_adapter(config) is None
+    assert resolve_beam_model(config) is None
     with pytest.raises(ValueError, match="TP/PP"):
         validate_gr_execution_runtime(config)
 
@@ -103,21 +103,17 @@ def test_reject_borrowed_pcp_group(config: NS) -> None:
 def test_partition_and_owner(config: NS, rank: int, monkeypatch: pytest.MonkeyPatch) -> None:
     tp = NS(world_size=4, rank_in_group=rank)
     monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: tp))
-    spec = resolve_beam_adapter(config)
-    adapter = spec.create()
-    graph = adapter._create_state(config)
-    adapter.state = graph
+    spec = resolve_beam_model(config)
+    graph = spec.create_state(config)
     graph.prefill = False
     graph.total_rows = 128
     graph._configure_rows()
-    assert graph.tp.group is adapter.partition.group is tp
+    assert graph.tp.group is graph.partition.group is tp
     assert graph.rows == 32 and graph.start == rank * 32
-    assert adapter.returns_output == (rank == 0)
+    assert graph.rank == rank
     torch.testing.assert_close(
-        adapter.partition.narrow(torch.arange(128)), torch.arange(32) + rank * 32
+        graph.partition.narrow(torch.arange(128)), torch.arange(32) + rank * 32
     )
-    adapter.reset()
-    assert adapter.state is None
 
 
 def test_binding_is_scoped() -> None:
@@ -155,16 +151,16 @@ def test_single_moe(config: NS, world: int, pcp: int, replicated: bool, valid: b
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.world_size = world
     config.parallel_config.prefill_context_parallel_size = pcp
-    spec = resolve_beam_adapter(config)
+    spec = resolve_beam_model(config)
     assert (spec is not None) == valid
     if valid:
         validate_gr_execution_runtime(config)
-        adapter = spec.create()
-        assert adapter.partition is None and adapter.returns_output
-        assert adapter.layout.layers == (40, 30, 10)
-        assert adapter.layout.gated_qkv == 9216
-        assert adapter.layout.conv_dim == 8192
-        assert adapter.layout.value_dim == 4096
+        graph = spec.create_state(config)
+        assert graph.partition is None and graph.rank == 0
+        assert graph.layout.layers == (40, 30, 10)
+        assert graph.layout.gated_qkv == 9216
+        assert graph.layout.conv_dim == 8192
+        assert graph.layout.value_dim == 4096
 
 
 @pytest.mark.parametrize("heads", [8, 16])  # type: ignore[misc]
@@ -318,16 +314,13 @@ def test_parallel_modes(config: NS, size: int, mode: str) -> None:
     config.parallel_config.tensor_parallel_size = size
     config.parallel_config.world_size = size
     if size == 1 and mode == "tp_sp":
-        assert resolve_beam_adapter(config) is None
+        assert resolve_beam_model(config) is None
         return
     validate_gr_execution_runtime(config)
-    spec = resolve_beam_adapter(config)
+    spec = resolve_beam_model(config)
     assert dict(spec.capabilities.parallel_sizes) == {"tensor_parallel_size": size}
-    adapter = spec.create()
-    assert adapter.partition is None
-    if size > 1:
-        assert adapter.parallel.tp_size == size
-        assert adapter.parallel.sequence_parallel == (mode == "tp_sp")
+    assert spec.parallel.tp_size == size
+    assert spec.parallel.sequence_parallel == (mode == "tp_sp")
     for rank in range(size):
         layout = ParallelLayout(size, rank, mode == "tp_sp")
         for n in (10240, 128):
@@ -342,7 +335,7 @@ def test_invalid_parallel_mode(config: NS, size: int, mode: str | bool) -> None:
     hf = config.model_config.hf_config
     hf.gr_qwen35_parallel = mode
     config.parallel_config.tensor_parallel_size = size
-    assert resolve_beam_adapter(config) is None
+    assert resolve_beam_model(config) is None
     with pytest.raises(ValueError):
         validate_gr_execution_runtime(config)
 
@@ -359,22 +352,20 @@ def test_decoder_parallel_contract(
     pc.world_size = pc.tensor_parallel_size = size
     pc.enable_expert_parallel = sp
     validate_gr_execution_runtime(config)
-    spec = resolve_beam_adapter(config)
+    spec = resolve_beam_model(config)
     group = NS(world_size=size, rank_in_group=size - 1)
     monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: group))
     with spec.model_load_context():
-        adapter = spec.create()
-    graph = adapter._create_state(config)
-    adapter.state = graph
+        graph = spec.create_state(config)
     assert not graph.tp.policy.replicated_experts
     assert graph.tp.policy.flashcomm is sp
-    assert not adapter.returns_output
+    assert graph.rank != 0
     for prompt, count in [(True, 10240), (False, 128)]:
         graph.prefill = prompt
         graph.total_rows = count
         graph._configure_rows()
         assert graph.rows == count and graph.start == 0
-        assert adapter.partition is None
+        assert graph.partition is None
     moe = NS(is_sequence_parallel=sp, ep_size=size if sp else 1)
     layer = NS(use_attn_reduce_scatter_for_moe=sp, mlp=NS(experts=NS(moe_config=moe)))
     graph._validate_layers([layer] * 40)
@@ -382,7 +373,7 @@ def test_decoder_parallel_contract(
     with pytest.raises(RuntimeError, match="SP/EP"):
         graph._validate_layers([layer] * 40)
     pc.enable_expert_parallel = not sp
-    assert resolve_beam_adapter(config) is None
+    assert resolve_beam_model(config) is None
 
 
 def test_projections_use_parallel_linears(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -464,7 +455,7 @@ def test_gqa_prefill_tracks_layer_and_prefix(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_moe_requires_explicit_opt_in(config: NS) -> None:
     del config.model_config.hf_config.gr_qwen35_parallel
-    assert resolve_beam_adapter(config) is None
+    assert resolve_beam_model(config) is None
 
 
 @pytest.mark.parametrize("size", [2, 4, 8])  # type: ignore[misc]

@@ -17,6 +17,7 @@ from .layout import DENSE_08
 class HybridState:
     xattention_page_size = 128
     xattention_flag = "GR_QWEN3_5_XATTENTION"
+    partition = None
     rank = 0
     size = 1
 
@@ -34,6 +35,8 @@ class HybridState:
         self.layers = None
 
     def set_parents(self, tokens, parents=None):
+        if self.prefill_tokens is None:
+            raise RuntimeError("Beam parents require a completed Prefill")
         if parents is None:
             parents = torch.zeros_like(tokens, dtype=torch.int64)
         self.parents = parents.reshape(-1).to(dtype=torch.int64, copy=True).clamp_min_(0)
@@ -130,16 +133,26 @@ class HybridState:
             )
         return self._selected_hidden(hidden)
 
-    def plan(self, stage):
-        ids = stage.input_ids
-        if ids.shape[0] != self.total_rows or stage.positions.shape[-1] != self.total_rows:
-            raise RuntimeError("Qwen requires unsharded token IDs and positions")
-        if self.rows != self.total_rows:
-            ids = ids.narrow(0, self.start, self.rows)
-        mode = "xattention" if self.xattention else "reference"
-        # Decode kernels share the Prefill addresses. Include the selected Decode
-        # implementation in the key even when preparing the Prefill stage.
-        return BeamStagePlan(stage.view, ids, self.parents, mode, self)
+    @contextmanager
+    def prepare_stage(self, view, ids, positions, *, is_last, constrained):
+        if view.batch_size != 1 or not constrained:
+            raise ValueError("Qwen3.5 requires one constrained request")
+        if view.stage_index not in (0, 1, 2) or is_last != (view.stage_index == 2):
+            raise ValueError("Expected one Prefill followed by two Decode steps")
+        if (
+            view.output_width != view.beam_width
+            or view.candidate_top_k != view.beam_width
+            or any(w != view.beam_width for w in view.dynamic_beam_widths or ())
+        ):
+            raise ValueError("Qwen3.5 requires a fixed Beam width and matching candidate width")
+        with self.forward(view, is_last):
+            if ids.shape[0] != self.total_rows or positions.shape[-1] != self.total_rows:
+                raise RuntimeError("Qwen requires unsharded token IDs and positions")
+            if self.rows != self.total_rows:
+                ids = ids.narrow(0, self.start, self.rows)
+            # Decode reuses Prefill addresses, so key all stages by the Decode mode.
+            mode = "xattention" if self.xattention else "reference"
+            yield BeamStagePlan(view, ids, self.parents, mode, self, positions)
 
     def bind(self, positions, parents):
         device = positions.device

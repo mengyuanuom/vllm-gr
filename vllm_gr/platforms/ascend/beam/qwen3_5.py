@@ -5,7 +5,7 @@
 from contextlib import nullcontext
 from typing import Any
 
-from .base import AscendBeamCapabilities, BeamModelAdapter
+from .base import AscendBeamCapabilities, BeamStageState
 
 
 class Qwen35DenseSpec:
@@ -40,7 +40,7 @@ class Qwen35DenseSpec:
             and getattr(cache, "enable_prefix_caching", None) is False
         )
 
-    def create(self) -> BeamModelAdapter:
-        from vllm_gr.v1.worker.npu.v2.qwen3_5.adapter import Qwen35Adapter
+    def create_state(self, config: Any) -> BeamStageState:
+        from vllm_gr.v1.worker.npu.v2.qwen3_5.state import HybridState
 
-        return Qwen35Adapter()
+        return HybridState(config)

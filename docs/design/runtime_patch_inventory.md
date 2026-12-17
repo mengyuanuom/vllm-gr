@@ -313,16 +313,16 @@ Risk: `medium`; process roles: `main`, `engine_core`, `worker`
 
 Scope: `backend`; backend ID: `ascend`
 
-With `gr_replicate_experts=True`, the multi-rank Qwen3.5 MoE adapter
+With `gr_replicate_experts=True`, the multi-rank Qwen3.5 MoE loader
 temporarily binds the constructors
 `qwen3_next.FusedMoEFactory`, `qwen3_next.Qwen3NextMLP` (shared branch),
 `qwen3_5.VocabParallelEmbedding` and `qwen3_5.ParallelLMHead` during loading.
 The TP loader shards attention projections. Experts and vocabulary
 layers stay replicated so SP ranks can process different rows independently.
 Ascend 0.34 selects a separate linear policy by the shared expert prefix.
-The adapter uses a local MLP prefix during construction only, keeps the
+The loader uses a local MLP prefix during construction only, keeps the
 checkpoint keys intact and checks both projections before loading weights.
-The adapter passes a local Ascend runner to the factory because the 0.34
+The loader passes a local Ascend runner to the factory because the 0.34
 backend can still reduce the final MoE output on the global TP group when
 `reduce_results=False`. Only replicated experts skip this reduction.
 Other threads delegate to the original constructors. The loader restores

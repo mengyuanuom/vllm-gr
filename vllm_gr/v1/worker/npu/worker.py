@@ -162,7 +162,7 @@ class AscendGRWorker(NPUWorker):
     def compile_or_warm_up_model(self):
         beam = getattr(self.model_runner, "_gr_ascend_beam", None)
         execution = getattr(beam, "beam_execution", None)
-        if beam is not None and execution is not None and execution.adapter is not None:
+        if beam is not None and execution is not None and beam.capabilities.supports_hybrid_cache:
             from vllm_ascend.worker.worker import CompilationTimes, set_random_seed
 
             # A vendor dummy run has no stage inputs or parent history. Warm the

@@ -87,6 +87,8 @@ def test_decode_forwards_previous_winners_and_request_local_pages(
         long: SimpleNamespace(block_ids=(7, 8, 11)),
     }
     forward = Mock(side_effect=decode_logits)
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+
     runner = SimpleNamespace(
         device=torch.device("cpu"),
         vllm_config=None,
@@ -98,11 +100,17 @@ def test_decode_forwards_previous_winners_and_request_local_pages(
             block_size=4,
             apply_scheduler_updates=Mock(),
         ),
-        execute_step=prefill,
+        model_spec=None,
         prepare_inputs=Mock(return_value=(states, None)),
         _forward=forward,
     )
     beam = AscendBeamExecution(runner, GRConfig(npu_xllm_beam_decision=False), {})
+    runner.beam_execution = beam
+    runner.execute_step = lambda frame, **kw: (
+        prefill(frame, **kw)
+        if kw["step"].decode_inputs is None
+        else AscendBeamRuntime.execute_step(runner, frame, **kw)
+    )
     # The packed terminal result is already on the host in this fixture.
     monkeypatch.setattr(beam, "_copy_terminal", lambda packed: (packed.clone(), Mock()))
     beam.execute(_frame(request, 0))
@@ -172,11 +180,19 @@ def test_failed_xllm_reorder_requires_retirement(monkeypatch: pytest.MonkeyPatch
             caches={"layer": cache}, block_size=128, apply_scheduler_updates=Mock()
         ),
         synchronize=torch.npu.synchronize,
-        execute_step=Mock(return_value=SimpleNamespace(logits=logits.repeat(batch, 1))),
+        model_spec=None,
         prepare_inputs=Mock(side_effect=lambda *args, **kwargs: (states.copy(), None)),
         _forward=Mock(return_value=logits.repeat(batch * width, 1)),
     )
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+
     beam = AscendBeamExecution(runner, GRConfig(npu_xllm_beam_decision=True), {})
+    runner.beam_execution = beam
+    runner.execute_step = lambda frame, **kw: (
+        SimpleNamespace(logits=logits.repeat(batch, 1))
+        if kw["step"].decode_inputs is None
+        else AscendBeamRuntime.execute_step(runner, frame, **kw)
+    )
     beam.execute(_frame(request, 0))
     beam.sample()
     beam.execute(_frame(request, 1))
@@ -248,13 +264,16 @@ def test_hybrid_and_paged_beam_share_search(
     pytest.importorskip("vllm_ascend")
     from contextlib import nullcontext
 
+    import vllm.config
     from vllm_ascend import ascend_forward_context
 
     from vllm_gr.constraints.backend import ConstraintOutput
-    from vllm_gr.platforms.ascend.beam.base import BeamStageInputs, BeamStagePlan
+    from vllm_gr.platforms.ascend.beam.base import BeamStagePlan
     from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
     from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
-    from vllm_gr.v1.worker.npu.v2.qwen3_5.adapter import Qwen35Adapter
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.state import HybridState
+
+    monkeypatch.setattr(vllm.config, "set_current_vllm_config", lambda *_: nullcontext())
 
     monkeypatch.setattr(
         ascend_forward_context, "set_ascend_forward_context", Mock(return_value=nullcontext())
@@ -268,24 +287,22 @@ def test_hybrid_and_paged_beam_share_search(
     )
     rid = request.items[0].request.request_id
     config = GRConfig(npu_xllm_beam_decision=False)
-    stages: list[BeamStageInputs] = []
-    adapter = Qwen35Adapter()
+    stages: list[BeamStagePlan] = []
     parents: list[torch.Tensor] = []
-
-    def plan(stage: BeamStageInputs) -> BeamStagePlan:
-        stages.append(stage)
-        return BeamStagePlan(stage.view, stage.input_ids, None, "reference", state)
-
-    state = SimpleNamespace(
-        forward=lambda *_: nullcontext(),
-        plan=plan,
-        bind=Mock(),
-        forward_hidden=lambda model, ids, pos: ids[-1:, None]
-        if ids.numel() == length
-        else ids[:, None],
-        set_parents=lambda tokens, indices: parents.append(indices.clone()),
+    state = HybridState(None)
+    state.expected_layers = (0, 0, 0)
+    monkeypatch.delenv(state.xattention_flag, raising=False)
+    monkeypatch.setattr(state, "bind", Mock())
+    monkeypatch.setattr(
+        state, "forward_hidden", lambda model, ids, pos: state._selected_hidden(ids[:, None])
     )
-    monkeypatch.setattr(adapter, "_create_state", lambda _: state)
+    original = state.set_parents
+
+    def save_parents(tokens: torch.Tensor, indices: torch.Tensor) -> None:
+        parents.append(indices.clone())
+        original(tokens, indices)
+
+    monkeypatch.setattr(state, "set_parents", save_parents)
 
     def select(logits: torch.Tensor, meta: Any, tries: Any) -> ConstraintOutput:
         assert meta.top_k == width
@@ -295,21 +312,31 @@ def test_hybrid_and_paged_beam_share_search(
         return ConstraintOutput(ids, scores, torch.ones_like(ids, dtype=torch.bool))
 
     def run(hybrid: bool) -> Any:
+        model = Mock(side_effect=lambda **kw: kw["input_ids"][:, None])
+        model.compute_logits.side_effect = lambda hidden: hidden.float()
         native = SimpleNamespace(
             device=torch.device("cpu"),
             vllm_config=None,
-            get_model=lambda: SimpleNamespace(compute_logits=lambda hidden: hidden.float()),
+            get_model=lambda: model,
         )
         runtime = AscendBeamRuntime(native, config)
-        if not hybrid:
-            monkeypatch.setattr(
-                runtime,
-                "execute_step",
-                lambda *a, **kw: SimpleNamespace(logits=torch.tensor([[3.0]])),
+        if hybrid:
+            runtime.model_spec = SimpleNamespace(create_state=lambda _: state)
+        else:
+            blocks = tuple(range((length + 127) // 128))
+            states = {rid: SimpleNamespace(block_ids=blocks)}
+            batch = SimpleNamespace(
+                req_ids=(rid,),
+                block_tables=(blocks,),
+                slot_mapping=tuple(range(length)),
+                query_start_loc=(0, length),
+                seq_lens=(length,),
+                logits_indices=(length - 1,),
+                token_ids=tuple(prompt),
+                positions=tuple(range(length)),
             )
-            states = {rid: SimpleNamespace(block_ids=tuple(range((length + 127) // 128)))}
-            monkeypatch.setattr(runtime, "prepare_inputs", lambda *a, **kw: (states, None))
-            monkeypatch.setattr(runtime, "_forward", lambda ids, *a, **kw: ids[:, None].float())
+            monkeypatch.setattr(runtime, "prepare_inputs", lambda *a, **kw: (states, batch))
+            monkeypatch.setattr(runtime, "_mask", Mock(return_value=None))
             runtime.kv_cache = SimpleNamespace(
                 caches={"layer": torch.zeros(2, 82, 128, 1, 8)},
                 block_size=128,
@@ -319,9 +346,12 @@ def test_hybrid_and_paged_beam_share_search(
             info=SimpleNamespace(table_metadata=SimpleNamespace(trie_count=1)),
             select_for_rows=select,
         )
-        beam = AscendBeamExecution(
-            runtime, config, {}, backend, adapter=adapter if hybrid else None
-        )
+        beam = AscendBeamExecution(runtime, config, {}, backend)
+        runtime.beam_execution = beam
+        execute = Mock(wraps=runtime.execute_step)
+        forward = Mock(wraps=runtime._forward)
+        monkeypatch.setattr(runtime, "execute_step", execute)
+        monkeypatch.setattr(runtime, "_forward", forward)
         monkeypatch.setattr(beam, "_copy_terminal", lambda packed: (packed.clone(), Mock()))
         for index in range(3):
             frame = _frame(request, index)
@@ -337,6 +367,18 @@ def test_hybrid_and_paged_beam_share_search(
                 ]
             beam.execute(frame)
             output = beam.sample()
+        assert execute.call_count == forward.call_count == 3
+        assert [call.kwargs["step"].view.stage_index for call in execute.call_args_list] == [
+            0,
+            1,
+            2,
+        ]
+        if hybrid:
+            stages.extend(call.args[3] for call in forward.call_args_list)
+            runtime.release_cache()
+            assert beam.history is None
+        else:
+            assert runtime.kv_cache.apply_scheduler_updates.call_count == 3
         result = output.get_output().gr_worker_results[request.batch_id].terminal_result
         beam.assert_drained()
         assert result.failure is None
@@ -356,7 +398,7 @@ def test_hybrid_and_paged_beam_share_search(
         [length] * width,
         [length + 1] * width,
     ]
-    assert [stage.input_ids.tolist() for stage in stages] == [
+    assert [stage.ids.tolist() for stage in stages] == [
         prompt,
         list(range(3 * width, 4 * width)),
         list(range(3 * width**2, 3 * width**2 + width)),
@@ -427,8 +469,9 @@ def test_dependent_graphs_bind_parents_reuse_and_invalidate() -> None:
         )
         tokens = torch.tensor(ids, device=device, dtype=torch.int32)
         indices = torch.tensor(parents, device=device) if parents is not None else None
-        plan = BeamStagePlan(view, tokens, indices, "test", state)
-        output = manager.replay(tokens, torch.full_like(tokens, step), plan)
+        positions = torch.full_like(tokens, step)
+        plan = BeamStagePlan(view, tokens, indices, "test", state, positions)
+        output = manager.replay(tokens, positions, plan)
         return list(output.tolist())
 
     try:

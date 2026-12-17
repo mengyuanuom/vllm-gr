@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Host-only checks for Beam adapter selection and parent-state isolation."""
+"""Host-only checks for Beam policy selection and parent-state isolation."""
 
 from types import SimpleNamespace as NS
 
@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from vllm_gr.config.execution import validate_gr_execution_runtime
-from vllm_gr.platforms.ascend.beam.registry import resolve_beam_adapter
+from vllm_gr.platforms.ascend.beam.registry import resolve_beam_model
 from vllm_gr.v1.beam.capabilities import BeamCapabilities, beam_capabilities
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
@@ -17,7 +17,7 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 @pytest.fixture  # type: ignore[misc]
 def config(monkeypatch: pytest.MonkeyPatch) -> NS:
     def capabilities(config: NS) -> BeamCapabilities | None:
-        spec = resolve_beam_adapter(config)
+        spec = resolve_beam_model(config)
         return spec.capabilities if spec else None
 
     platform = NS(get_beam_capabilities=capabilities)
@@ -36,7 +36,7 @@ def config(monkeypatch: pytest.MonkeyPatch) -> NS:
 
 def test_default_preserves_uniform_decoder(config: NS) -> None:
     del config.model_config.hf_config.gr_qwen3_5_dense
-    assert resolve_beam_adapter(config) is None
+    assert resolve_beam_model(config) is None
     assert beam_capabilities(config) == BeamCapabilities()
     with pytest.raises(ValueError, match="uniform text decoder"):
         validate_gr_execution_runtime(config)
@@ -65,12 +65,12 @@ def test_unsupported_config_keeps_native_checks(config: NS, path: str, value: ob
     for field in fields:
         node = getattr(node, field)
     setattr(node, key, value)
-    assert resolve_beam_adapter(config) is None
+    assert resolve_beam_model(config) is None
     with pytest.raises(ValueError, match="uniform text decoder"):
         validate_gr_execution_runtime(config)
 
 
-def test_adapter_does_not_relax_other_checks(config: NS) -> None:
+def test_hybrid_policy_does_not_relax_other_checks(config: NS) -> None:
     validate_gr_execution_runtime(config)
     caps = beam_capabilities(config)
     assert caps.supports_hybrid_text and caps.supports_hybrid_cache
@@ -83,26 +83,55 @@ def test_adapter_does_not_relax_other_checks(config: NS) -> None:
         validate_gr_execution_runtime(config)
 
 
-def test_worker_history_isolation_and_reset(config: NS) -> None:
-    spec = resolve_beam_adapter(config)
+def test_worker_history_isolation(config: NS) -> None:
+    spec = resolve_beam_model(config)
     assert spec is not None
-    first, second = spec.create(), spec.create()
+    first, second = spec.create_state(config), spec.create_state(config)
     assert first is not second
-    from vllm_gr.v1.worker.npu.v2.qwen3_5.state import HybridState
-
-    first.state = HybridState(config)
+    first.prefill_tokens = 3
     parents = torch.tensor([2, 2, 0, 1])
     first.set_parents(torch.zeros_like(parents), parents)
-    torch.testing.assert_close(first.state.parents, parents)
+    torch.testing.assert_close(first.parents, parents)
+    assert second.parents is None
     with pytest.raises(RuntimeError, match="Prefill"):
         second.set_parents(None, None)
-    first.reset()
-    first.reset()
-    with pytest.raises(RuntimeError, match="Prefill"):
-        first.set_parents(None, None)
 
 
-def test_backend_without_adapter_keeps_native_policy(
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "constrained,last,candidate_width,message",
+    [
+        (False, False, 128, "constrained"),
+        (True, True, 128, "two Decode"),
+        (True, False, 64, "fixed Beam"),
+    ],
+)
+def test_bad_stage_does_not_initialize_history(
+    config: NS, constrained: bool, last: bool, candidate_width: int, message: str
+) -> None:
+    spec = resolve_beam_model(config)
+    assert spec is not None
+    state = spec.create_state(config)
+    view = NS(
+        kind="prefill",
+        batch_size=1,
+        stage_index=0,
+        beam_width=128,
+        output_width=128,
+        candidate_top_k=candidate_width,
+        dynamic_beam_widths=None,
+        num_prompt_tokens_by_request=(3,),
+    )
+    with (
+        pytest.raises(ValueError, match=message),
+        state.prepare_stage(
+            view, torch.arange(3), torch.arange(3), is_last=last, constrained=constrained
+        ),
+    ):
+        pytest.fail("Invalid Beam inputs reached the model")
+    assert state.prefill_tokens is None and state.parents is None
+
+
+def test_backend_without_hybrid_support_keeps_native_policy(
     config: NS, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from vllm_gr.platforms.interface import GRPlatform

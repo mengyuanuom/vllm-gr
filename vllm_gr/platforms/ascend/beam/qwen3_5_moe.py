@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
-from .base import AscendBeamCapabilities, BeamModelAdapter
+from .base import AscendBeamCapabilities, BeamStageState
 from .parallel import MoEParallelPolicy
 
 
@@ -76,12 +76,13 @@ class Qwen35MoESpec:
 
         return replicated_layers()
 
-    def create(self) -> BeamModelAdapter:
+    def create_state(self, config: Any) -> BeamStageState:
         if self.parallel.tp_size == 1:
-            from vllm_gr.v1.worker.npu.v2.qwen3_5.adapter import Qwen35Adapter
             from vllm_gr.v1.worker.npu.v2.qwen3_5.layout import MOE_35B
+            from vllm_gr.v1.worker.npu.v2.qwen3_5.state import HybridState
 
-            return Qwen35Adapter(layout=MOE_35B)
-        from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.adapter import Qwen35MoEAdapter
+            return HybridState(config, MOE_35B)
+        from vllm_gr.v1.worker.npu.v2.parallel.collectives import TensorParallelContext
+        from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.state import TPState
 
-        return Qwen35MoEAdapter(self.parallel)
+        return TPState(config, TensorParallelContext(self.parallel))

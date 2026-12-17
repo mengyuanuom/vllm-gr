@@ -52,7 +52,7 @@ class AscendGRModelRunner(NPUModelRunner):
         beam.close()
         close_gr_attention(self)
         try:
-            spec = beam.adapter_spec
+            spec = beam.model_spec
             with spec.model_load_context() if spec else nullcontext():
                 super().load_model(*args, **kwargs)
             with set_current_vllm_config(self.vllm_config):
@@ -209,8 +209,8 @@ class AscendGRModelRunner(NPUModelRunner):
         self._gr_ready = False
         if graph is not None:
             graph.close()
-        if execution is not None and execution.adapter is not None:
-            execution.adapter.reset()
+        if execution is not None:
+            execution.history = None
 
     def finish_gr_weight_update(self) -> None:
         execution = self._gr_ascend_beam.beam_execution

@@ -75,11 +75,13 @@ with the input projection.
 
 ### Beam execution and shape constraints
 
-Both Qwen adapters use the OneRec GR dispatch, constraint backend, Beam
-advance and terminal output. The NPU worker prepares stage inputs and
-projects the selected hidden rows. The adapter binds hybrid attention and
-parent-indexed GDN and GQA history. This path does not use OneRec's paged
-suffix reorder or xLLM Beam decision kernel.
+Qwen3.5 and OneRec run Prefill and every Decode through the same NPU
+`execute_step()` and `_forward()`. They share graph dispatch, logits
+projection, constraint selection, Beam advance and terminal output.
+The worker prepares paged KV metadata for OneRec. For Qwen3.5 it binds
+parent-indexed GDN and GQA history and checks rank-local output rows.
+Hybrid history does not use paged suffix reorder or the xLLM Beam
+decision kernel.
 
 The worker's AscendGraphManager owns warmup, ACL capture, static inputs,
 replay and teardown for both paged Beam and hybrid models. Paged Beam uses

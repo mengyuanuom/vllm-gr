@@ -4,13 +4,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_gr.constraints.backend import ConstraintMetadata
-from vllm_gr.platforms.ascend.beam.base import BeamModelAdapter, BeamStageInputs
+from vllm_gr.platforms.ascend.beam.base import BeamStageState
 from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
@@ -54,6 +55,16 @@ def _logical_output(ids=(), *, rejected=False):
     )
 
 
+@dataclass(frozen=True, slots=True)
+class BeamStep:
+    """One validated dispatch. Decode uses the preceding device winners."""
+
+    metadata: GRStageMetadata
+    view: BeamBatchExecutionView
+    constrained: bool
+    decode_inputs: tuple[torch.Tensor, torch.Tensor] | None
+
+
 class AscendBeamExecution:
     def __init__(
         self,
@@ -62,10 +73,8 @@ class AscendBeamExecution:
         options,
         constraint_backend=None,
         tokenizer=None,
-        *,
-        adapter: BeamModelAdapter | None = None,
     ):
-        self.adapter = adapter
+        self.history: BeamStageState | None = None
         self.runner = runner
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
@@ -207,10 +216,35 @@ class AscendBeamExecution:
                     self._active_backend = self.constraint_backend
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
                 self._prepare_session_inputs(metadata, view)
-                logits = self._prefill(frame, metadata, view)
+                decode_inputs = None
             else:
-                logits = self._decode(frame, metadata, view)
-            self.pending = metadata, view, logits
+                if self.beams is None or self.beams.width != view.input_width:
+                    raise RuntimeError("GR Decode has no matching previous device state")
+                assert metadata.decode_step is not None
+                decode_inputs = (
+                    self.beams.latest_token_ids.reshape(-1).contiguous(),
+                    self._decode_positions[metadata.decode_step],
+                )
+            step = BeamStep(metadata, view, self._active_backend is not None, decode_inputs)
+            cached = metadata.user_kv_cached_tokens
+            output = self.runner.execute_step(
+                frame,
+                step=step,
+                # The scheduler tracks one logical token per request during Decode.
+                # Only the previous winners reach the model.
+                decode_token_ids={}
+                if decode_inputs is None
+                else dict.fromkeys(view.request_ids, 0),
+                logits_projection=self._projection(metadata.stage_index),
+                output_request_ids=view.request_ids,
+                prepare_prefix_table=self._prepare_prefix_table
+                if self._prefix_lens is not None
+                else None,
+                user_kv_prefill=(cached, metadata.num_prompt_tokens)
+                if decode_inputs is None and cached is not None
+                else None,
+            )
+            self.pending = metadata, view, output.logits
             return
         except UserKVGraphReplayRejected as error:
             self._rejected_stage = (
@@ -227,34 +261,6 @@ class AscendBeamExecution:
         except BaseException:
             self._failed = True
             raise
-
-    def _prefill(self, frame, metadata, view):
-        if self.adapter is not None:
-            tokens, positions = self.runner.prepare_cold_prompt(frame, view)
-            return self._model_stage(metadata, view, tokens, positions)
-
-        cached_tokens = metadata.user_kv_cached_tokens
-        return self.runner.execute_step(
-            frame,
-            decode_token_ids={},
-            logits_projection=self._projection(metadata.stage_index),
-            output_request_ids=view.request_ids,
-            prepare_prefix_table=(
-                self._prepare_prefix_table if self._prefix_lens is not None else None
-            ),
-            user_kv_prefill=(
-                (cached_tokens, metadata.num_prompt_tokens) if cached_tokens is not None else None
-            ),
-        ).logits
-
-    def _model_stage(self, metadata, view, tokens, positions):
-        assert self.adapter is not None
-        stage = BeamStageInputs(
-            view, tokens, positions, metadata.is_last_stage, self._active_backend is not None
-        )
-        return self.runner.forward_adapter(
-            self.adapter, stage, logits_projection=self._projection(metadata.stage_index)
-        )
 
     def _prepare_session_inputs(self, metadata, view):
         params = metadata.beam_params
@@ -322,22 +328,12 @@ class AscendBeamExecution:
             self.runner.kv_cache.caches, batch, width, steps, self.runner.device
         )
 
-    def _decode(self, frame, metadata, view):
+    def prepare_decode_metadata(self, states, stage: BeamStep):
         runner = self.runner
-        if self.beams is None or self.beams.width != view.input_width:
-            raise RuntimeError("GR Decode has no matching previous device state")
-        step = metadata.decode_step
-        tokens = self.beams.latest_token_ids.reshape(-1).contiguous()
-        positions = self._decode_positions[step]
-        if self.adapter is not None:
-            return self._model_stage(metadata, view, tokens.to(torch.int32), positions)
         cache = runner.kv_cache
-        # Only logical progress is sent to vLLM. Placeholders never enter
-        # model inputs or the paged prompt cache.
-        states, _ = runner.prepare_inputs(
-            frame, decode_token_ids=dict.fromkeys(view.request_ids, 0)
-        )
-        cache.apply_scheduler_updates(frame)
+        metadata, view = stage.metadata, stage.view
+        step = metadata.decode_step
+        assert step is not None
         batch, width = view.batch_size, view.input_width
         if self.suffix is None:
             steps = metadata.beam_params.max_tokens - 1
@@ -373,7 +369,7 @@ class AscendBeamExecution:
             beam_slots = self._beam_slots[:batch]
         from vllm_gr.v1.attention.backends.ascend_v2 import BeamDecodeMetadata
 
-        attn = BeamDecodeMetadata(
+        return BeamDecodeMetadata(
             table,
             self._prefix_lens,
             self.suffix.caches,
@@ -382,16 +378,6 @@ class AscendBeamExecution:
             beam_slots=beam_slots,
             prefix_lens_cpu=tuple(view.num_prompt_tokens_by_request),
         )
-        logits = runner._forward(
-            tokens,
-            positions,
-            tuple(range(batch * width)),
-            attn,
-            logits_projection=self._projection(metadata.stage_index),
-            require_full_decode=metadata.user_kv_managed,
-        )
-        runner.requests = states
-        return logits
 
     def sample(self):
         try:
@@ -449,7 +435,7 @@ class AscendBeamExecution:
 
     def _table_candidates(self, backend, view, logits, temperatures):
         """Select locally, then restore GR row order before the common Beam decision."""
-        partition = self.adapter.partition if self.adapter is not None else None
+        partition = self.history.partition if self.history is not None else None
         rows = view.num_execution_rows if partition is None else partition.rows
         prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=logits.device)
         if self.beams is not None:
@@ -544,8 +530,8 @@ class AscendBeamExecution:
         )
         if metadata.is_last_stage:
             return beams
-        if self.adapter is not None:
-            self.adapter.set_parents(beams.latest_token_ids, parents)
+        if self.history is not None:
+            self.history.set_parents(beams.latest_token_ids, parents)
         elif metadata.kind is GRStageKind.DECODE:
             assert self.suffix is not None
             target = self.suffix
@@ -600,7 +586,7 @@ class AscendBeamExecution:
         return self._terminal_host_buffer, event
 
     def _terminal(self, metadata, view, output):
-        if self.adapter is not None and not self.adapter.returns_output:
+        if self.history is not None and self.history.rank != 0:
             self._release()
             return attach_stage_receipt(output, metadata, resources_released=True)
         packed, steps = self._pack_terminal(metadata)

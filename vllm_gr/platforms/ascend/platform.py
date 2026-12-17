@@ -34,9 +34,9 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
     supports_sid_stage_vocab = True
 
     def get_beam_capabilities(self, config: VllmConfig) -> BeamCapabilities | None:
-        from .beam.registry import resolve_beam_adapter
+        from .beam.registry import resolve_beam_model
 
-        spec = resolve_beam_adapter(config)
+        spec = resolve_beam_model(config)
         return spec.capabilities if spec else None
 
     def get_gr_worker_cls(self) -> str:
