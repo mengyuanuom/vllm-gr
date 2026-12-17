@@ -10,12 +10,25 @@ from typing import TYPE_CHECKING, Any, Protocol
 from vllm_gr.v1.beam.capabilities import BeamCapabilities
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from contextlib import AbstractContextManager
 
     import torch
+    from vllm.v1.core.sched.output import SchedulerOutput
 
+    from vllm_gr.v1.beam.dispatch import GRStageMetadata
     from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
     from vllm_gr.v1.worker.npu.v2.parallel.partition import BeamPartition
+
+
+@dataclass(frozen=True, slots=True)
+class BeamStep:
+    """One validated dispatch. Decode uses the preceding device winners."""
+
+    metadata: GRStageMetadata
+    view: BeamBatchExecutionView
+    constrained: bool
+    decode_inputs: tuple[torch.Tensor, torch.Tensor] | None
 
 
 class BeamStageState(Protocol):
@@ -28,12 +41,11 @@ class BeamStageState(Protocol):
 
     def prepare_stage(
         self,
-        view: BeamBatchExecutionView,
-        ids: torch.Tensor,
-        positions: torch.Tensor,
+        frame: SchedulerOutput,
+        step: BeamStep,
         *,
-        is_last: bool,
-        constrained: bool,
+        model: Any,
+        upload: Callable[[tuple[int, ...], torch.dtype], torch.Tensor],
     ) -> AbstractContextManager[BeamStagePlan]: ...
 
     def set_parents(self, tokens: torch.Tensor, parents: torch.Tensor) -> None: ...

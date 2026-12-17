@@ -275,9 +275,8 @@ def test_hybrid_and_paged_beam_share_search(
 
     monkeypatch.setattr(vllm.config, "set_current_vllm_config", lambda *_: nullcontext())
 
-    monkeypatch.setattr(
-        ascend_forward_context, "set_ascend_forward_context", Mock(return_value=nullcontext())
-    )
+    context = Mock(return_value=nullcontext())
+    monkeypatch.setattr(ascend_forward_context, "set_ascend_forward_context", context)
     prompt = [1] * (length - 1) + [3]
     request = make_batch_request(prompt_token_ids=prompt)
     request = replace(
@@ -348,6 +347,7 @@ def test_hybrid_and_paged_beam_share_search(
         )
         beam = AscendBeamExecution(runtime, config, {}, backend)
         runtime.beam_execution = beam
+        context.reset_mock()
         execute = Mock(wraps=runtime.execute_step)
         forward = Mock(wraps=runtime._forward)
         monkeypatch.setattr(runtime, "execute_step", execute)
@@ -374,6 +374,12 @@ def test_hybrid_and_paged_beam_share_search(
             2,
         ]
         if hybrid:
+            assert [c.kwargs["num_tokens"] for c in context.call_args_list] == [
+                length,
+                width,
+                width,
+            ]
+            assert all(c.args[0].dtype == torch.int32 for c in forward.call_args_list)
             stages.extend(call.args[3] for call in forward.call_args_list)
             runtime.release_cache()
             assert beam.history is None

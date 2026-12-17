@@ -13,7 +13,11 @@ import numpy as np
 import torch
 from vllm.logger import init_logger
 
-from vllm_gr.platforms.ascend.beam.base import AscendBeamCapabilities, BeamStagePlan
+from vllm_gr.platforms.ascend.beam.base import (
+    AscendBeamCapabilities,
+    BeamStagePlan,
+    BeamStep,
+)
 from vllm_gr.platforms.ascend.beam.registry import resolve_beam_model
 from vllm_gr.v1.attention.backends.ascend_v2 import (
     AscendAttentionMetadata,
@@ -24,7 +28,7 @@ from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
 from .acl_graph import AscendGraphManager
-from .beam_runner import AscendBeamExecution, BeamStep
+from .beam_runner import AscendBeamExecution
 from .beam_state import advance_beams
 from .candidates import ProjectedConstraintBackend
 from .input_batch import prepare_input_batch
@@ -133,11 +137,7 @@ class AscendBeamRuntime:
         elif self.constraint_backend is None:
             options["stage_lm_head"] = False
         self.beam_execution = AscendBeamExecution(
-            self,
-            gr,
-            options,
-            self.constraint_backend,
-            tokenizer,
+            self, gr, options, self.constraint_backend, tokenizer
         )
 
         candidates = max(width, resolve_candidate_width(gr))
@@ -390,70 +390,6 @@ class AscendBeamRuntime:
         host = np.fromiter(values, dtype=np_dtype, count=len(values))
         return torch.from_numpy(host).to(self.device)
 
-    def prepare_cold_prompt(self, frame, view):
-        """Hybrid caches use one complete prompt without paged KV block tables."""
-        (req,) = frame.scheduled_new_reqs
-        (length,) = view.num_prompt_tokens_by_request
-        if (
-            req.req_id != view.request_ids[0]
-            or req.num_computed_tokens
-            or req.replay_start
-            or len(req.prefill_token_ids) != length
-            or frame.num_scheduled_tokens[req.req_id] != length
-        ):
-            raise ValueError("Hybrid Beam requires one complete cold Prefill")
-        return self._upload_ints(req.prefill_token_ids, torch.int32), torch.arange(
-            length, device=self.device
-        )
-
-    def _project_logits(self, selected, logits_projection):
-        logits = (
-            self.get_model().compute_logits(selected)
-            if logits_projection is None
-            else logits_projection(selected)
-        )
-        if logits is None:
-            raise RuntimeError("Ascend model did not produce logits")
-        return logits
-
-    def _prepare_hybrid_step(self, stack: ExitStack, frame, step: BeamStep) -> BeamStagePlan:
-        from vllm.config import CUDAGraphMode
-        from vllm_ascend.ascend_forward_context import set_ascend_forward_context
-
-        beam = self.beam_execution
-        assert beam is not None and self.model_spec is not None
-        if step.metadata.user_kv_managed:
-            raise ValueError("Hybrid Beam does not support user KV")
-        if step.decode_inputs is None:
-            ids, positions = self.prepare_cold_prompt(frame, step.view)
-            if beam.history is None:
-                beam.history = self.model_spec.create_state(self.vllm_config)
-        else:
-            ids, positions = step.decode_inputs
-            ids = ids.to(torch.int32)
-            if beam.history is None:
-                raise RuntimeError("Decode requires a completed Prefill")
-        # FlashComm needs the global token count even when the rank owns fewer rows.
-        stack.enter_context(
-            set_ascend_forward_context(
-                {},
-                self.vllm_config,
-                num_tokens=ids.numel(),
-                model_instance=self.get_model(),
-                aclgraph_runtime_mode=CUDAGraphMode.NONE,
-                skip_compiled=True,
-            )
-        )
-        return stack.enter_context(
-            beam.history.prepare_stage(
-                step.view,
-                ids,
-                positions,
-                is_last=step.metadata.is_last_stage,
-                constrained=step.constrained,
-            )
-        )
-
     def _forward(
         self,
         token_ids: tuple[int, ...] | torch.Tensor,
@@ -478,12 +414,13 @@ class AscendBeamRuntime:
             if isinstance(positions, torch.Tensor)
             else self._upload_ints(positions, torch.long)
         )
-        indices = None
-        if logits_indices is not None and (
-            len(logits_indices) != len(input_ids)
-            or any(row != i for i, row in enumerate(logits_indices))
-        ):
-            indices = torch.tensor(logits_indices, dtype=torch.long, device=self.device)
+        all_rows = logits_indices is None or (
+            len(logits_indices) == len(input_ids)
+            and all(row == i for i, row in enumerate(logits_indices))
+        )
+        indices = (
+            None if all_rows else torch.tensor(logits_indices, dtype=torch.long, device=self.device)
+        )
         with torch.inference_mode(), set_current_vllm_config(self.vllm_config):
             hidden = None
             graph = self.graph_manager
@@ -519,13 +456,20 @@ class AscendBeamRuntime:
                     input_ids, position_ids, metadata, compile_only=compile_only
                 )
             selected = hidden if indices is None else hidden.index_select(0, indices)
-            return self._project_logits(selected, logits_projection)
+            logits = (
+                self.get_model().compute_logits(selected)
+                if logits_projection is None
+                else logits_projection(selected)
+            )
+        if logits is None:
+            raise RuntimeError("Ascend model did not produce logits")
+        return logits
 
     def execute_step(
         self,
         scheduler_output: SchedulerOutput,
         *,
-        decode_token_ids: Mapping[str, int],
+        decode_token_ids: Mapping[str, int] | None = None,
         step: BeamStep | None = None,
         logits_projection=None,
         output_request_ids: tuple[str, ...] | None = None,
@@ -538,17 +482,33 @@ class AscendBeamRuntime:
             prompt_tokens = None
             require_full_decode = False
             if step is not None and self.model_spec is not None:
-                metadata = self._prepare_hybrid_step(stack, scheduler_output, step)
+                beam = self.beam_execution
+                assert beam is not None
+                if beam.history is None:
+                    if step.decode_inputs is not None:
+                        raise RuntimeError("Decode requires a completed Prefill")
+                    beam.history = self.model_spec.create_state(self.vllm_config)
+                metadata = stack.enter_context(
+                    beam.history.prepare_stage(
+                        scheduler_output, step, model=self.get_model(), upload=self._upload_ints
+                    )
+                )
                 req_ids = step.view.request_ids
-                ids, positions = metadata.ids, metadata.positions
-                # The hybrid kernels already select the final Prefill row.
-                logits_indices = None
+                ids, positions, logits_indices = metadata.ids, metadata.positions, None
             else:
                 cache = self.kv_cache
                 if cache is None:
                     raise RuntimeError("Ascend KV cache has not been initialized")
+                if step is not None:
+                    output_request_ids = step.view.request_ids
+                    cached = step.metadata.user_kv_cached_tokens
+                    if step.decode_inputs is not None:
+                        # vLLM accounts for one logical token per request.
+                        decode_token_ids = dict.fromkeys(output_request_ids, 0)
+                    elif cached is not None:
+                        user_kv_prefill = (cached, step.metadata.num_prompt_tokens)
                 states, batch = self.prepare_inputs(
-                    scheduler_output, decode_token_ids=decode_token_ids
+                    scheduler_output, decode_token_ids=decode_token_ids or {}
                 )
                 if user_kv_prefill is not None:
                     prompt_tokens = self._validate_user_kv_prefill(cache, batch, user_kv_prefill)
@@ -557,6 +517,7 @@ class AscendBeamRuntime:
                     assert self.beam_execution is not None
                     req_ids = step.view.request_ids
                     metadata = self.beam_execution.prepare_decode_metadata(states, step)
+                    # Only previous winners reach the model, never the scheduler placeholders.
                     ids, positions = step.decode_inputs
                     logits_indices = tuple(range(step.view.num_execution_rows))
                     require_full_decode = step.metadata.user_kv_managed

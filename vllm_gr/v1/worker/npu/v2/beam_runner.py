@@ -4,14 +4,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_gr.constraints.backend import ConstraintMetadata
-from vllm_gr.platforms.ascend.beam.base import BeamStageState
+from vllm_gr.platforms.ascend.beam.base import BeamStageState, BeamStep
 from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
@@ -55,25 +54,8 @@ def _logical_output(ids=(), *, rejected=False):
     )
 
 
-@dataclass(frozen=True, slots=True)
-class BeamStep:
-    """One validated dispatch. Decode uses the preceding device winners."""
-
-    metadata: GRStageMetadata
-    view: BeamBatchExecutionView
-    constrained: bool
-    decode_inputs: tuple[torch.Tensor, torch.Tensor] | None
-
-
 class AscendBeamExecution:
-    def __init__(
-        self,
-        runner,
-        gr_config,
-        options,
-        constraint_backend=None,
-        tokenizer=None,
-    ):
+    def __init__(self, runner, gr_config, options, constraint_backend=None, tokenizer=None):
         self.history: BeamStageState | None = None
         self.runner = runner
         self.gr_config = gr_config
@@ -225,23 +207,12 @@ class AscendBeamExecution:
                     self.beams.latest_token_ids.reshape(-1).contiguous(),
                     self._decode_positions[metadata.decode_step],
                 )
-            step = BeamStep(metadata, view, self._active_backend is not None, decode_inputs)
-            cached = metadata.user_kv_cached_tokens
             output = self.runner.execute_step(
                 frame,
-                step=step,
-                # The scheduler tracks one logical token per request during Decode.
-                # Only the previous winners reach the model.
-                decode_token_ids={}
-                if decode_inputs is None
-                else dict.fromkeys(view.request_ids, 0),
+                step=BeamStep(metadata, view, self._active_backend is not None, decode_inputs),
                 logits_projection=self._projection(metadata.stage_index),
-                output_request_ids=view.request_ids,
                 prepare_prefix_table=self._prepare_prefix_table
                 if self._prefix_lens is not None
-                else None,
-                user_kv_prefill=(cached, metadata.num_prompt_tokens)
-                if decode_inputs is None and cached is not None
                 else None,
             )
             self.pending = metadata, view, output.logits
@@ -407,7 +378,22 @@ class AscendBeamExecution:
         temperatures = self._temperatures
         assert temperatures is not None
         if self._active_backend is not None:
-            candidates = self._table_candidates(self._active_backend, view, logits, temperatures)
+            partition = self.history.partition if self.history is not None else None
+            rows = partition.row_slice if partition is not None else slice(None)
+            prefixes = torch.zeros((logits.shape[0], 3), dtype=torch.int32, device=logits.device)
+            if self.beams is not None:
+                prefixes[:, : metadata.stage_index].copy_(
+                    self.beams.sequences.reshape(view.num_execution_rows, -1)[rows]
+                )
+            candidates = self._active_backend.select_for_rows(
+                logits.contiguous(),
+                ConstraintMetadata(
+                    prefixes, temperatures, metadata.stage_index, view.candidate_top_k
+                ),
+                view.expand_per_request(self.trie_ids)[rows],
+            )
+            if partition is not None:
+                candidates = partition.gather_candidates(candidates)
         elif self.sid_vocab is not None:
             candidates = select_sid_stage_candidates(
                 logits,
@@ -432,26 +418,6 @@ class AscendBeamExecution:
         if metadata.is_last_stage:
             return self._terminal(metadata, view, output)
         return attach_stage_receipt(output, metadata)
-
-    def _table_candidates(self, backend, view, logits, temperatures):
-        """Select locally, then restore GR row order before the common Beam decision."""
-        partition = self.history.partition if self.history is not None else None
-        rows = view.num_execution_rows if partition is None else partition.rows
-        prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=logits.device)
-        if self.beams is not None:
-            sequences = self.beams.sequences.reshape(view.num_execution_rows, -1)
-            if partition is not None:
-                sequences = partition.narrow(sequences)
-            prefixes[:, : view.stage_index].copy_(sequences)
-        tries = view.expand_per_request(self.trie_ids)
-        if partition is not None:
-            tries = tries[partition.start : partition.start + partition.rows]
-        candidates = backend.select_for_rows(
-            logits.contiguous(),
-            ConstraintMetadata(prefixes, temperatures, view.stage_index, view.candidate_top_k),
-            tries,
-        )
-        return candidates if partition is None else partition.gather_candidates(candidates)
 
     def _xllm_result_width(self, metadata, view, candidates) -> int | None:
         if (

@@ -38,10 +38,15 @@ class BeamPartition:
     def start(self) -> int:
         return self.rows * self.group.rank_in_group
 
+    @property
+    def row_slice(self) -> slice:
+        """Use the same GR row range for Beam prefixes and constraint trie IDs."""
+        return slice(self.start, self.start + self.rows)
+
     def narrow(self, tensor: torch.Tensor) -> torch.Tensor:
         if tensor.shape[0] != self.width:
             raise ValueError(f"Expected {self.width} full Beam rows, got {tensor.shape[0]}")
-        return tensor.narrow(0, self.start, self.rows)
+        return tensor[self.row_slice]
 
     def gather(self, tensor: torch.Tensor) -> torch.Tensor:
         if tensor.shape[0] != self.rows:

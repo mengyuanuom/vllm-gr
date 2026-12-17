@@ -146,9 +146,29 @@ class HybridState:
             hidden = self.decoder.run(ids, positions)
         return self._selected_hidden(hidden)
 
+    @staticmethod
+    def _cold_prompt(frame, view, upload):
+        """The hybrid history starts from one complete, uncached prompt."""
+        (req,) = frame.scheduled_new_reqs
+        (length,) = view.num_prompt_tokens_by_request
+        if (
+            req.req_id != view.request_ids[0]
+            or req.num_computed_tokens
+            or req.replay_start
+            or len(req.prefill_token_ids) != length
+            or frame.num_scheduled_tokens[req.req_id] != length
+        ):
+            raise ValueError("Hybrid Beam requires one complete cold Prefill")
+        ids = upload(req.prefill_token_ids, torch.int32)
+        return ids, torch.arange(length, device=ids.device)
+
     @contextmanager
-    def prepare_stage(self, view, ids, positions, *, is_last, constrained):
-        if view.batch_size != 1 or not constrained:
+    def prepare_stage(self, frame, step, *, model, upload):
+        view = step.view
+        is_last = step.metadata.is_last_stage
+        if step.metadata.user_kv_managed:
+            raise ValueError("Hybrid Beam does not support user KV")
+        if view.batch_size != 1 or not step.constrained:
             raise ValueError("Qwen3.5 requires one constrained request")
         if view.stage_index not in (0, 1, 2) or is_last != (view.stage_index == 2):
             raise ValueError("Expected one Prefill followed by two Decode steps")
@@ -158,7 +178,27 @@ class HybridState:
             or any(w != view.beam_width for w in view.dynamic_beam_widths or ())
         ):
             raise ValueError("Qwen3.5 requires a fixed Beam width and matching candidate width")
-        with self.forward(view, is_last):
+        if step.decode_inputs is None:
+            ids, positions = self._cold_prompt(frame, view, upload)
+        else:
+            ids, positions = step.decode_inputs
+            ids = ids.to(torch.int32)
+
+        from vllm.config import CUDAGraphMode
+        from vllm_ascend.ascend_forward_context import set_ascend_forward_context
+
+        # FlashComm uses the global token count before SP narrows the input rows.
+        with (
+            set_ascend_forward_context(
+                {},
+                self.config,
+                num_tokens=ids.numel(),
+                model_instance=model,
+                aclgraph_runtime_mode=CUDAGraphMode.NONE,
+                skip_compiled=True,
+            ),
+            self.forward(view, is_last),
+        ):
             if ids.shape[0] != self.total_rows or positions.shape[-1] != self.total_rows:
                 raise RuntimeError("Qwen requires unsharded token IDs and positions")
             if self.rows != self.total_rows:

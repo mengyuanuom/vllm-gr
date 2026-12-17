@@ -124,7 +124,14 @@ def test_bad_stage_does_not_initialize_history(
     with (
         pytest.raises(ValueError, match=message),
         state.prepare_stage(
-            view, torch.arange(3), torch.arange(3), is_last=last, constrained=constrained
+            NS(),
+            NS(
+                view=view,
+                metadata=NS(is_last_stage=last, user_kv_managed=False),
+                constrained=constrained,
+            ),
+            model=None,
+            upload=None,
         ),
     ):
         pytest.fail("Invalid Beam inputs reached the model")
