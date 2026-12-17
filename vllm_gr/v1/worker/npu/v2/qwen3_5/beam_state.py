@@ -60,24 +60,16 @@ def reference_decode(q, pk, pv, k, v, scale):
 
 
 @contextmanager
-def capture_context(context, *, local_rows=None):
+def capture_context(context):
     """Rewind MoE dispatch between warmup and capture, including failure paths."""
     missing = object()
     index = getattr(context, "moe_layer_index", missing)
-    rows = getattr(context, "max_tokens_across_pcp", missing)
 
     def rewind():
         if index is not missing:
             context.moe_layer_index = index
 
     try:
-        if local_rows is not None:
-            context.max_tokens_across_pcp = local_rows
         yield rewind
     finally:
         rewind()
-        if local_rows is not None:
-            if rows is missing:
-                del context.max_tokens_across_pcp
-            else:
-                context.max_tokens_across_pcp = rows

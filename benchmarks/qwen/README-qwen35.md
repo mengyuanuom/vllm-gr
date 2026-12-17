@@ -40,9 +40,17 @@ runs default to TP+SP. Use `--disable-sp` for pure TP or `--enable-sp` to
 override `Q35_PARALLEL=tp`. The corresponding environment variables are
 `Q35_CARDS`, `Q35_DEVICES` and `Q35_PARALLEL`.
 
-Native TP stays at one to keep every BF16 expert on each device. The adapter
-uses a PCP process group for communication and implements head sharding
-itself. Keep EP, PP, DP and DCP disabled.
+The driver passes the device count as `tensor_parallel_size` and leaves PCP,
+DCP, PP and DP at one with EP disabled. The native TP group owns the collectives.
+vLLM loads rank-local GQA and GDN weights. The model retains full BF16 experts,
+embeddings and LM heads on each rank to keep different SP rows independent.
+Older launchers that set TP1 with PCP greater than one are incompatible.
+
+In TP4+SP4 Decode, local row 0 corresponds to global beam rows 0, 32, 64
+and 96 on the four ranks. Concatenating vocabulary shards at that point
+would combine scores from different beams. Each rank projects its own 32
+rows against the complete vocabulary and applies the constraint locally.
+Ranks then gather the candidates in beam order for a single global search.
 
 | TP | GQA Q/KV heads per rank | GDN K/V heads | SP Prefill/Decode rows |
 | --- | --- | --- | --- |

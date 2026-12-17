@@ -78,16 +78,13 @@ class HybridState:
         if (len(self.seen), len(self.gdn), len(self.prefix_kv)) != self.expected_layers:
             raise RuntimeError("Missing hybrid layers in the Beam graph")
 
-    def _chunk_config(self):
-        return self.config
-
     def _initialize_metadata(self, device):
         if self.prefill:
             from vllm_ascend.attention.gdn_attn_builder import (
                 _build_non_spec_chunked_prefill_metadata,
             )
 
-            cfg = self._chunk_config()
+            cfg = self.config
             starts = torch.tensor([0, self.total_rows], dtype=torch.int32, device="cpu")
             self.query_start = starts.to(device)
             self.prefill_chunk = _build_non_spec_chunked_prefill_metadata(
@@ -220,9 +217,7 @@ class HybridGraph(HybridState):
         before = self._state()
         from vllm.forward_context import get_forward_context
 
-        with capture_context(
-            get_forward_context(), local_rows=self.rows if self.size > 1 else None
-        ) as rewind:
+        with capture_context(get_forward_context()) as rewind:
             self._model_forward(model, static_ids, static_pos)
             torch.npu.synchronize()
             rewind()

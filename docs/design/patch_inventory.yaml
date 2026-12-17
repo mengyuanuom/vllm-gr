@@ -306,11 +306,11 @@ patches:
   owner: vllm_gr/v1/worker/npu/v2/qwen3_5_moe/experts.py
   scope: backend
   backend_id: ascend
-  installer: local_experts
+  installer: replicated_layers
   activation: Explicit Qwen3.5 MoE multi-rank Beam model loading only
   validator_or_test: tests/v1/beam/test_qwen35_moe_cpu.py::test_factory_restores_after_load_failure
   process_roles: [worker]
-  removal_condition: Native replicated expert routing independent of the PCP communicator
+  removal_condition: Native per-layer replication options for experts and vocabulary layers under TP
 retired_patches:
 - id: GR-PATCH-012
   historical_target: AscendGRWorker weight-update methods and the loaded model LogitsProcessor instance

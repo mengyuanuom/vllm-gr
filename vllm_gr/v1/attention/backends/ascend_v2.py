@@ -49,16 +49,6 @@ def create_causal_mask(device: torch.device) -> torch.Tensor:
 
 class AscendBeamAttentionBackend(AscendAttentionBackend):
     @classmethod
-    def supports_pcp(cls) -> bool:
-        from vllm.config.vllm import get_current_vllm_config_or_none
-
-        from vllm_gr.v1.beam.capabilities import beam_capabilities
-
-        caps = beam_capabilities(get_current_vllm_config_or_none())
-        pcp = dict(caps.parallel_sizes).get("prefill_context_parallel_size", 1)
-        return pcp > 1 or super().supports_pcp()
-
-    @classmethod
     def supports_batch_invariance(cls) -> bool:
         # Beam uses its own FIA/cascade or XAttention execution; the vendor's
         # batch-invariance guarantee does not cover these paths.

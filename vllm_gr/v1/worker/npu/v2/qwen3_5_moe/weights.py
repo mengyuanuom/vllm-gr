@@ -1,37 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Shard packed GDN and gated attention weights before projection."""
+"""Consume native vLLM TP weights without partitioning local heads twice."""
 
 import torch
 
 
 def gdn_weights(m, layout):
-    def shard(x, sizes, heads):
-        # Split packed projections first: contiguous chunks of QKVZ would mix heads.
-        parts = x.split(sizes, 0)
-        return torch.cat([layout.shard(y, h) for y, h in zip(parts, heads, strict=True)], 0)
-
+    tp = layout.size
     if (
         m.gqa_interleaved_layout
         or m.conv1d.bias is not None
-        or m.in_proj_qkvz.weight.shape != (12288, 2048)
-        or m.in_proj_ba.weight.shape != (64, 2048)
-        or m.out_proj.weight.shape != (2048, 4096)
+        or m.in_proj_qkvz.weight.shape != (12288 // tp, 2048)
+        or m.out_proj.weight.shape != (2048, 4096 // tp)
+        or m.conv1d.weight.numel() != 8192 * 4 // tp
+        or m.A_log.shape != (32 // tp,)
+        or m.dt_bias.shape != (32 // tp,)
     ):
-        raise ValueError("Expected non-interleaved Qwen3.5 MoE GDN projections")
+        raise ValueError("Expected native Qwen3.5 GDN TP shards")
+
+    # Some vLLM layouts replicate the small BA projection. B and A are packed
+    # separately, so a contiguous slice of the combined matrix would be wrong.
+    ba = m.in_proj_ba.weight
+    if getattr(m, "disable_tp_for_ba_proj", False) and ba.shape == (64, 2048):
+        ba = torch.cat([layout.shard(part, 32) for part in ba.chunk(2, 0)], 0)
+    if ba.shape != (64 // tp, 2048):
+        raise ValueError("Unexpected Qwen3.5 GDN BA projection layout")
     return (
-        shard(m.in_proj_qkvz.weight, [2048, 2048, 4096, 4096], [16, 16, 32, 32]),
-        shard(m.in_proj_ba.weight, [32, 32], [32, 32]),
-        shard(m.conv1d.weight.view(8192, 4), [2048, 2048, 4096], [16, 16, 32]).T.contiguous(),
-        layout.shard(m.A_log, 32),
-        layout.shard(m.dt_bias, 32),
-        layout.shard(m.out_proj.weight, 32, axis=1),
+        m.in_proj_qkvz.weight,
+        ba,
+        m.conv1d.weight.view(8192 // tp, 4).T.contiguous(),
+        m.A_log,
+        m.dt_bias,
+        m.out_proj.weight,
     )
 
 
 def gqa_weights(layer, layout):
-    q, k, v = layer.qkv_proj.weight.split([8192, 512, 512], 0)
-    return (
-        torch.cat([layout.shard(q, 16), layout.shard(k, 2), layout.shard(v, 2)], 0),
-        layout.shard(layer.o_proj.weight, 16, axis=1),
-    )
+    # QKVParallelLinear already replicates KV heads when TP exceeds two.
+    qkv = layer.qkv_proj.weight
+    out = layer.o_proj.weight
+    rows = 8192 // layout.size + 512 * max(1, 2 // layout.size)
+    if qkv.shape != (rows, 2048) or out.shape != (2048, 4096 // layout.size):
+        raise ValueError("Expected native Qwen3.5 GQA TP shards")
+    return qkv, out

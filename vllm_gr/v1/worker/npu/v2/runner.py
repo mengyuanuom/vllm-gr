@@ -74,9 +74,7 @@ class AscendGRModelRunner(NPUModelRunner):
             allocation = kv_cache_config
         else:
             allocation = extend_kv_cache(kv_cache_config, graph.extra_blocks)
-        spec = beam.adapter_spec
-        with spec.cache_context(self) if spec else nullcontext():
-            super().initialize_kv_cache(allocation, kv_cache_allocation_context)
+        super().initialize_kv_cache(allocation, kv_cache_allocation_context)
         if beam.requires_beam_kv_allocation:
             beam.bind_cache(kv_cache_config, self.kv_caches_by_layer, allocation.num_blocks)
 

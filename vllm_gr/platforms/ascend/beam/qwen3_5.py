@@ -20,9 +20,6 @@ class Qwen35DenseSpec:
     def model_load_context(self):
         return nullcontext()
 
-    def cache_context(self, runner):
-        return nullcontext()
-
     def matches(self, config: Any) -> bool:
         model = getattr(config, "model_config", None)
         hf = getattr(model, "hf_config", None)

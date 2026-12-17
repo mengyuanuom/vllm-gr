@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Configurable head and row sharding for the Qwen3.5-35B-A3B text decoder."""
 
-from contextlib import contextmanager, nullcontext
-from copy import copy
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,7 +17,7 @@ class Qwen35MoESpec:
     @property
     def capabilities(self) -> AscendBeamCapabilities:
         return AscendBeamCapabilities(
-            parallel_sizes=(("prefill_context_parallel_size", self.group_size),),
+            parallel_sizes=(("tensor_parallel_size", self.group_size),),
             supports_hybrid_text=True,
             supports_hybrid_cache=True,
             requires_beam_kv_allocation=False,
@@ -66,8 +65,8 @@ class Qwen35MoESpec:
             getattr(hf, "model_type", None) == "qwen3_5_moe"
             and all(getattr(text, key, None) == value for key, value in expected.items())
             and not getattr(model, "is_encoder_decoder", False)
-            and getattr(pc, "prefill_context_parallel_size", None) == self.group_size
-            and getattr(pc, "tensor_parallel_size", None) == 1
+            and getattr(pc, "prefill_context_parallel_size", 1) == 1
+            and getattr(pc, "tensor_parallel_size", None) == self.group_size
             and getattr(pc, "world_size", self.group_size) == self.group_size
             and not getattr(pc, "enable_expert_parallel", False)
             and getattr(device, "device_type", None) == "npu"
@@ -77,32 +76,9 @@ class Qwen35MoESpec:
     def model_load_context(self):
         if self.group_size == 1:
             return nullcontext()
-        from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.experts import local_experts
+        from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.experts import replicated_layers
 
-        return local_experts()
-
-    @contextmanager
-    def cache_context(self, runner):
-        if self.group_size == 1:
-            yield
-            return
-        # Keep the model communicator, but allocate a local native KV layout.
-        original = runner.vllm_config
-        local = copy(original)
-        local.parallel_config = copy(original.parallel_config)
-        local.parallel_config.prefill_context_parallel_size = 1
-        missing = object()
-        saved = getattr(runner, "pcp_manager", missing)
-        runner.vllm_config = local
-        runner.pcp_manager = None
-        try:
-            yield
-        finally:
-            runner.vllm_config = original
-            if saved is missing:
-                del runner.pcp_manager
-            else:
-                runner.pcp_manager = saved
+        return replicated_layers()
 
     def create(self) -> BeamModelAdapter:
         if self.group_size == 1:

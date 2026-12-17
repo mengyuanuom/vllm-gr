@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """TP attention heads with optional SP token rows on the configured communicator."""
 
-from copy import copy
-
 import torch.distributed as dist
 
 from ..parallel.layout import ParallelLayout
@@ -18,10 +16,10 @@ class ShardedGraph(HybridGraph):
     xattention_flag = "VLLM_GR_QWEN35_XATTENTION"
 
     def __init__(self, config, size, sequence_parallel):
-        from vllm.distributed import get_pcp_group
+        from vllm.distributed import get_tp_group
 
         super().__init__(config, MOE_35B)
-        self.group = get_pcp_group()
+        self.group = get_tp_group()
         self.rank = self.group.rank_in_group
         self.size = self.group.world_size
         if self.size != size:
@@ -43,12 +41,6 @@ class ShardedGraph(HybridGraph):
             if self.layout.split_rows and not self.prefill
             else None
         )
-
-    def _chunk_config(self):
-        cfg = copy(self.config)
-        cfg.parallel_config = copy(cfg.parallel_config)
-        cfg.parallel_config.tensor_parallel_size = self.size
-        return cfg
 
     def _attention_kernels(self):
         from . import gdn, gqa

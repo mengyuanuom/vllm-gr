@@ -313,11 +313,20 @@ Risk: `medium`; process roles: `main`, `engine_core`, `worker`
 
 Scope: `backend`; backend ID: `ascend`
 
-Only the multi-rank Qwen3.5 MoE adapter temporarily binds
-`qwen3_next.FusedMoEFactory` while loading weights. Other threads delegate to
-the original factory. The loader restores it on success or failure. Single-device
-adapters do not install it. Remove this binding once the native factory accepts
-local replicated routing independently of the PCP group.
+Only the multi-rank Qwen3.5 MoE adapter temporarily binds the constructors
+`qwen3_next.FusedMoEFactory`, `qwen3_next.Qwen3NextMLP` (shared branch),
+`qwen3_5.VocabParallelEmbedding` and `qwen3_5.ParallelLMHead` during loading.
+The native TP loader shards attention projections. Experts and vocabulary
+layers stay replicated so SP ranks can process different rows independently.
+Ascend 0.34 selects a separate linear policy by the shared expert prefix.
+The adapter uses a local MLP prefix during construction only, keeps the
+checkpoint keys intact and checks both projections before loading weights.
+The adapter passes a local Ascend runner to the factory because the 0.34
+backend can still reduce the final MoE output on the global TP group when
+`reduce_results=False`. Only replicated experts skip this reduction.
+Other threads delegate to the original constructors. The loader restores
+bindings on success or failure. Remove them when the model exposes equivalent
+per-layer replication options.
 
 During graph capture, attention overrides belong to individual layer instances
 and are restored on exit. The CPU tests cover instance restoration and factory

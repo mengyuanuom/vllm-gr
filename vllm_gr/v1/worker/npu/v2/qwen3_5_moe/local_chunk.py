@@ -145,8 +145,7 @@ def chunk_gated_delta_rule(
         )
     if keep_meta is not None:
         # Scatter the compacted final_state back to the original [N, H, K, V]
-        # layout the PCP state recursion expects; empty segments keep their
-        # initial state.
+        # layout. Empty segments keep their initial state.
         _fs_full = initial_state.clone()
         _fs_full[keep_meta] = final_state
         final_state = _fs_full

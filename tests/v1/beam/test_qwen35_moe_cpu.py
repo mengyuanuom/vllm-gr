@@ -54,7 +54,7 @@ def config(monkeypatch: pytest.MonkeyPatch) -> NS:
     return NS(
         model_config=NS(hf_config=hf, is_hybrid=True),
         scheduler_config=NS(async_scheduling=True),
-        parallel_config=NS(tensor_parallel_size=1, prefill_context_parallel_size=4),
+        parallel_config=NS(tensor_parallel_size=4, prefill_context_parallel_size=1),
         device_config=NS(device_type="npu"),
         cache_config=NS(enable_prefix_caching=False),
     )
@@ -66,7 +66,7 @@ def config(monkeypatch: pytest.MonkeyPatch) -> NS:
         ("model_config.hf_config.qwen35_head_tp4", False),
         ("model_config.hf_config.text_config.num_key_value_heads", 4),
         ("model_config.hf_config.text_config.num_experts", 128),
-        ("parallel_config.tensor_parallel_size", 4),
+        ("parallel_config.tensor_parallel_size", 1),
         ("parallel_config.prefill_context_parallel_size", 2),
         ("parallel_config.enable_expert_parallel", True),
         ("cache_config.enable_prefix_caching", True),
@@ -84,26 +84,27 @@ def test_reject_incompatible_config(config: NS, path: str, value: object) -> Non
         validate_gr_execution_runtime(config)
 
 
-def test_local_cache_restores_group(config: NS) -> None:
-    validate_gr_execution_runtime(config)
-    spec = resolve_beam_adapter(config)
-    assert spec is not None
-    manager = object()
-    runner = NS(vllm_config=config, pcp_manager=manager)
-    with pytest.raises(RuntimeError, match="abort"), spec.cache_context(runner):
-        assert runner.vllm_config.parallel_config.prefill_context_parallel_size == 1
-        assert config.parallel_config.prefill_context_parallel_size == 4
-        assert runner.pcp_manager is None
-        raise RuntimeError("abort")
-    assert runner.vllm_config is config and runner.pcp_manager is manager
+def test_reject_borrowed_pcp_group(config: NS) -> None:
+    config.parallel_config.tensor_parallel_size = 1
+    config.parallel_config.prefill_context_parallel_size = 4
+    assert resolve_beam_adapter(config) is None
+    with pytest.raises(ValueError, match="TP/PP"):
+        validate_gr_execution_runtime(config)
 
 
 @pytest.mark.parametrize("rank", range(4))  # type: ignore[misc]
-def test_partition_and_owner(config: NS, rank: int) -> None:
+def test_partition_and_owner(config: NS, rank: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    tp = NS(world_size=4, rank_in_group=rank)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: tp))
     spec = resolve_beam_adapter(config)
     adapter = spec.create()
-    part = BeamPartition(128, NS(world_size=4, rank_in_group=rank))
-    adapter.graph = NS(rank=rank, partition=part)
+    graph = adapter._create_graph(config)
+    adapter.graph = graph
+    graph.prefill = False
+    graph.total_rows = 128
+    graph._configure_rows()
+    assert graph.group is adapter.partition.group is tp
+    assert graph.rows == 32 and graph.start == rank * 32
     assert adapter.returns_output == (rank == 0)
     torch.testing.assert_close(
         adapter.partition.narrow(torch.arange(128)), torch.arange(32) + rank * 32
@@ -141,6 +142,7 @@ def test_candidate_gather_keeps_score_bits(monkeypatch: pytest.MonkeyPatch) -> N
 def test_single_moe(config: NS, world: int, pcp: int, dual: bool, valid: bool) -> None:
     config.model_config.hf_config.gr_qwen35_moe_single = True
     config.model_config.hf_config.qwen35_head_tp4 = dual
+    config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.world_size = world
     config.parallel_config.prefill_context_parallel_size = pcp
     spec = resolve_beam_adapter(config)
@@ -172,21 +174,13 @@ def test_reference_attention_groups(heads: int) -> None:
     torch.testing.assert_close(actual, expected)
 
 
-@pytest.mark.parametrize("rows", [None, 2560, 32])  # type: ignore[misc]
-@pytest.mark.parametrize("existing", [False, True])  # type: ignore[misc]
-def test_capture_rewinds_moe_index_on_failure(rows: int | None, existing: bool) -> None:
+def test_capture_rewinds_moe_index_on_failure() -> None:
     from vllm_gr.v1.worker.npu.v2.qwen3_5.beam_state import capture_context
 
     ctx = NS(moe_layer_index=7)
-    if existing:
-        ctx.max_tokens_across_pcp = 4096
     before = vars(ctx).copy()
-    with (
-        pytest.raises(RuntimeError, match="abort"),
-        capture_context(ctx, local_rows=rows) as rewind,
-    ):
-        if rows is not None:
-            assert ctx.max_tokens_across_pcp == rows
+    with pytest.raises(RuntimeError, match="abort"), capture_context(ctx) as rewind:
+        assert vars(ctx) == before
         ctx.moe_layer_index += 40
         rewind()
         assert ctx.moe_layer_index == 7
@@ -213,11 +207,90 @@ def test_factory_restores_after_load_failure() -> None:
     assert module.FusedMoEFactory is factory
 
 
-def test_cache_context_does_not_invent_manager(config: NS) -> None:
-    runner = NS(vllm_config=config)
-    with resolve_beam_adapter(config).cache_context(runner):
-        assert runner.pcp_manager is None
-    assert not hasattr(runner, "pcp_manager")
+def test_replicated_moe_preserves_rank_local_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe import experts
+
+    class Runner:
+        def _maybe_reduce_final_output(self, *args: object) -> torch.Tensor:
+            raise AssertionError("Local SP rows must not enter the global TP reduction")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.fused_moe.fused_moe",
+        NS(AscendMoERunner=Runner),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.fused_moe.router.router_factory",
+        NS(create_ascend_fused_moe_router=Mock()),
+    )
+    config = NS(tp_size=1, ep_size=1, skip_final_all_reduce=True)
+
+    def factory(**kwargs: object) -> object:
+        assert kwargs["tp_size"] == 1 and kwargs["reduce_results"] is False
+        cls = kwargs["runner_cls"]
+        assert isinstance(cls, type)
+        runner = cls()
+        runner.moe_config = config
+        return runner
+
+    module = NS(FusedMoEFactory=factory)
+    experts._local_runner_cls.cache_clear()
+    try:
+        with experts._bind_factory(module):
+
+            def build() -> Runner:
+                local = module.FusedMoEFactory(
+                    hidden_size=2048,
+                    num_experts=256,
+                    top_k=8,
+                    renormalize=True,
+                    shared_experts=shared,
+                )
+                assert isinstance(local, Runner)
+                return local
+
+            shared = NS(gate_up_proj=NS(tp_size=1), down_proj=NS(tp_size=1))
+            runner = build()
+            states = torch.arange(12).reshape(3, 4)
+            assert runner._maybe_reduce_final_output(states, None) is states
+            assert torch.equal(runner._maybe_reduce_final_output(states, 3, False), states[:, :3])
+            shared.down_proj.tp_size = 4
+            with pytest.raises(ValueError, match="shared expert projections"):
+                build()
+            shared.down_proj.tp_size = 1
+            config.ep_size = 2
+            with pytest.raises(ValueError, match="replicated experts"):
+                build()
+    finally:
+        experts._local_runner_cls.cache_clear()
+    assert module.FusedMoEFactory is factory
+
+
+def test_replicated_layers_are_scoped_to_loading_thread() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.experts import _replicate
+
+    def create(**kwargs: object) -> dict[str, object]:
+        return kwargs
+
+    module = NS(MLP=create, Head=create)
+    with (
+        pytest.raises(RuntimeError, match="abort"),
+        _replicate(module, "MLP", shared_only=True),
+        _replicate(module, "Head"),
+    ):
+        assert module.Head() == {"disable_tp": True}
+        assert module.MLP(prefix="mlp") == {"prefix": "mlp"}
+        assert module.MLP(prefix="mlp.shared_expert") == {
+            "disable_tp": True,
+            "prefix": "mlp.local_mlp",
+        }
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(module.Head).result() == {}
+        raise RuntimeError("abort")
+    assert module.MLP is module.Head is create
 
 
 @pytest.mark.parametrize("rank", [-1, 4])  # type: ignore[misc]
@@ -232,11 +305,11 @@ def test_parallel_modes(config: NS, size: int, mode: str) -> None:
     hf = config.model_config.hf_config
     del hf.qwen35_head_tp4
     hf.gr_qwen35_parallel = mode
-    config.parallel_config.prefill_context_parallel_size = size
+    config.parallel_config.tensor_parallel_size = size
     config.parallel_config.world_size = size
     validate_gr_execution_runtime(config)
     spec = resolve_beam_adapter(config)
-    assert dict(spec.capabilities.parallel_sizes)["prefill_context_parallel_size"] == size
+    assert dict(spec.capabilities.parallel_sizes) == {"tensor_parallel_size": size}
     adapter = spec.create()
     assert adapter.partition is None
     if size > 1:
@@ -256,7 +329,7 @@ def test_invalid_parallel_mode(config: NS, size: int, mode: str | bool) -> None:
     hf = config.model_config.hf_config
     del hf.qwen35_head_tp4
     hf.gr_qwen35_parallel = mode
-    config.parallel_config.prefill_context_parallel_size = size
+    config.parallel_config.tensor_parallel_size = size
     assert resolve_beam_adapter(config) is None
     with pytest.raises(ValueError):
         validate_gr_execution_runtime(config)
@@ -301,7 +374,7 @@ def test_bad_shards() -> None:
 
 
 @pytest.mark.parametrize("size", [2, 4, 8])  # type: ignore[misc]
-def test_packed_gdn_and_gqa_weight_slices(size: int) -> None:
+def test_native_tp_weights_are_not_sharded_twice(size: int) -> None:
     from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.weights import gdn_weights, gqa_weights
 
     def rows(n: int) -> torch.Tensor:
@@ -309,32 +382,36 @@ def test_packed_gdn_and_gqa_weight_slices(size: int) -> None:
 
     layer = NS(
         gqa_interleaved_layout=False,
-        in_proj_qkvz=NS(weight=rows(12288)),
-        in_proj_ba=NS(weight=rows(64)),
-        conv1d=NS(weight=torch.arange(8192)[:, None].expand(8192, 4), bias=None),
-        A_log=torch.arange(32),
-        dt_bias=torch.arange(32),
-        out_proj=NS(weight=rows(4096).T),
-        qkv_proj=NS(weight=rows(9216)),
-        o_proj=NS(weight=rows(4096).T),
+        in_proj_qkvz=NS(weight=rows(12288 // size)),
+        in_proj_ba=NS(weight=rows(64 // size)),
+        conv1d=NS(weight=torch.arange(8192 // size)[:, None].expand(-1, 4), bias=None),
+        A_log=torch.arange(32 // size),
+        dt_bias=torch.arange(32 // size),
+        out_proj=NS(weight=rows(4096 // size).T),
+        qkv_proj=NS(weight=rows(8192 // size + 512)),
+        o_proj=NS(weight=rows(4096 // size).T),
     )
+    layout = ParallelLayout(size, size - 1, True)
+    qkvz, gates, conv, al, dt, wo = gdn_weights(layer, layout)
+    assert qkvz is layer.in_proj_qkvz.weight and gates is layer.in_proj_ba.weight
+    assert conv.shape == (4, 8192 // size) and conv.is_contiguous()
+    assert al is layer.A_log and dt is layer.dt_bias and wo is layer.out_proj.weight
+    qkv, out = gqa_weights(layer, layout)
+    assert qkv is layer.qkv_proj.weight and out is layer.o_proj.weight
+    layer.in_proj_ba.weight = rows(64)
+    with pytest.raises(ValueError, match="BA projection"):
+        gdn_weights(layer, layout)
+    layer.disable_tp_for_ba_proj = True
     for rank in range(size):
-        layout = ParallelLayout(size, rank, True)
-        qkvz, gates, conv, al, dt, wo = gdn_weights(layer, layout)
-
-        def expected(counts: list[int]) -> torch.Tensor:
-            pieces = torch.arange(sum(counts)).split(counts)
-            return torch.cat([x.chunk(size)[rank] for x in pieces])
-
-        assert torch.equal(qkvz[:, 0], expected([2048, 2048, 4096, 4096]))
-        assert torch.equal(gates[:, 0], expected([32, 32]))
-        assert torch.equal(conv[0], expected([2048, 2048, 4096]))
-        assert torch.equal(al, dt) and torch.equal(dt, expected([32]))
-        assert torch.equal(wo[0], expected([4096]))
-        qkv, out = gqa_weights(layer, layout)
-        kv = torch.arange(512).chunk(2)[rank // (size // 2)]
-        assert torch.equal(qkv[:, 0], torch.cat([expected([8192]), kv + 8192, kv + 8704]))
-        assert torch.equal(out[0], wo[0])
+        gates = gdn_weights(layer, ParallelLayout(size, rank, True))[1]
+        expected = torch.arange(32).chunk(size)[rank]
+        assert torch.equal(gates[:, 0], torch.cat([expected, expected + 32]))
+    layer.in_proj_qkvz.weight = rows(12288)
+    layer.qkv_proj.weight = rows(9216)
+    with pytest.raises(ValueError, match="GDN TP"):
+        gdn_weights(layer, layout)
+    with pytest.raises(ValueError, match="GQA TP"):
+        gqa_weights(layer, layout)
 
 
 def test_shared_xattention_pages() -> None:

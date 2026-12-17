@@ -73,7 +73,7 @@ def test_graph_stage_ownership(size: int, split: bool, monkeypatch: pytest.Monke
         graph = HybridGraph(None)
     else:
         group = SimpleNamespace(world_size=size, rank_in_group=size - 1)
-        monkeypatch.setattr("vllm.distributed.get_pcp_group", lambda: group)
+        monkeypatch.setattr("vllm.distributed.get_tp_group", lambda: group)
         graph = ShardedGraph(None, size, split)
     graph.expected_layers = (0, 0, 0)
     monkeypatch.setenv(graph.xattention_flag, "1")
