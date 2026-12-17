@@ -5,34 +5,41 @@
 import os
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 
 import torch
 
 from vllm_gr.platforms.ascend.beam.base import BeamStagePlan
 
+from ..parallel.collectives import TensorParallelContext
+from ..parallel.partition import BeamPartition
 from .beam_state import capture_context, scoped_attention, xattention_decode_metadata
-from .layout import DENSE_08
+from .layout import DENSE_08, Layout
+from .weights import GDNWeights
 
 
 class HybridState:
     xattention_page_size = 128
     xattention_flag = "GR_QWEN3_5_XATTENTION"
-    partition = None
-    rank = 0
-    size = 1
 
-    def __init__(self, config, layout=DENSE_08):
-        self.layout = layout
+    def __init__(
+        self, config, layout: Layout = DENSE_08, *, tp: TensorParallelContext | None = None
+    ):
+        self.tp = tp
+        self.rank = tp.layout.rank if tp else 0
+        self.partition: BeamPartition | None = None
+        self.layout = layout.for_rank(tp.layout) if tp else layout
         self.expected_layers = layout.layers
+        self.gdn_weights: dict[str, GDNWeights] = {}
         self.mask = None
-        self.prefix_kv = {}
-        self.suffix_kv = {}
-        self.gdn = {}
+        self.prefix_kv: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.suffix_kv: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.gdn: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         self.prefill_tokens: int | None = None
-        self.parents = None
-        self.seen = set()
+        self.parents: torch.Tensor | None = None
+        self.seen: set[str] = set()
         self.config = config
-        self.layers = None
+        self.layers: tuple[tuple[Any, Any], ...] | None = None
 
     def set_parents(self, tokens, parents=None):
         if self.prefill_tokens is None:
@@ -42,8 +49,12 @@ class HybridState:
         self.parents = parents.reshape(-1).to(dtype=torch.int64, copy=True).clamp_min_(0)
 
     def _configure_rows(self):
-        self.rows = self.total_rows
-        self.start = 0
+        if self.tp is None:
+            self.start, self.rows = 0, self.total_rows
+        else:
+            self.start, self.rows, self.partition = self.tp.input_rows(
+                self.total_rows, prefill=self.prefill
+            )
 
     @contextmanager
     def forward(self, view, is_last):
@@ -100,24 +111,44 @@ class HybridState:
                     length, self.xattention_page_size, self.step, device
                 )
 
-    def _attention_kernels(self):
-        from . import gdn, gqa
-
-        return gdn.forward, gqa.forward
+    def _validate_layers(self, layers):
+        assert self.tp is not None
+        sp = self.tp.policy.flashcomm
+        ep = self.tp.policy.ep_size
+        if len(layers) != self.expected_layers[0]:
+            raise RuntimeError("Missing Qwen3.5 decoder layers")
+        for layer in layers:
+            moe = layer.mlp.experts.moe_config
+            if (
+                layer.use_attn_reduce_scatter_for_moe != sp
+                or moe.is_sequence_parallel != sp
+                or moe.ep_size != ep
+            ):
+                raise RuntimeError("Qwen3.5 SP/EP layout differs from the requested mode")
 
     def _attention_layers(self, model):
         from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
         from vllm_ascend.patch.worker.patch_qwen3_5 import _GDN_PATCH_TARGET
 
-        gdn, gqa = self._attention_kernels()
+        from . import gdn, gqa
+
+        if self.tp is not None and not self.tp.policy.replicated_experts:
+            from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer
+
+            self._validate_layers(
+                [m for m in model.modules() if isinstance(m, Qwen3_5DecoderLayer)]
+            )
         for layer in model.modules():
             if isinstance(layer, _GDN_PATCH_TARGET):
-                yield layer, gdn
+                yield layer, gdn.forward
             elif isinstance(layer, Qwen3NextAttention):
-                yield layer, gqa
+                yield layer, gqa.forward
 
     def _selected_hidden(self, hidden):
-        return hidden[-1:] if self.prefill else hidden
+        if not self.prefill:
+            return hidden
+        last = hidden[-1:]
+        return self.tp.final_prompt_row(last) if self.tp is not None else last
 
     def forward_hidden(self, model, ids, positions):
         from vllm.forward_context import get_forward_context

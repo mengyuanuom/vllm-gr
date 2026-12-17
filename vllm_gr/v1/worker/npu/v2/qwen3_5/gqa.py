@@ -1,22 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Gated GQA with a shared prefix and parent-selected suffix."""
+"""Gated GQA with a shared prefix and parent-selected suffix for local heads."""
 
 import torch
 import torch_npu
-from torch.nn.functional import linear
 
+from . import projections
 from .beam_state import reference_decode, select_parents
 
 
 def forward(self, st, positions, hidden_states, output=None):
+    heads, kv_heads = st.layout.q_heads, st.layout.kv_heads
     n = st.total_rows
     name = self.attn.layer_name
     st.seen.add(name)
-    heads = st.layout.q_heads
-    if tuple(self.qkv_proj.weight.shape) != (st.layout.gated_qkv, st.layout.hidden):
-        raise ValueError("Unexpected gated QKV shape")
-    qkv = linear(hidden_states, self.qkv_proj.weight)
+    qkv = projections.gqa(self, st, hidden_states)
     pos = st.full_pos if st.full_pos.ndim == 2 else st.full_pos[None].expand(3, -1)
     cs = self.rotary_emb.cos_sin_cache[pos].to(qkv)
     q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
@@ -25,7 +23,7 @@ def forward(self, st, positions, hidden_states, output=None):
         k_weight=1.0 + self.k_norm.weight,
         cos_sin=cs,
         num_q_heads=heads,
-        num_kv_heads=2,
+        num_kv_heads=kv_heads,
         head_size=256,
         eps=self.config.rms_norm_eps,
         mrope_section=self.rotary_emb.mrope_section,
@@ -34,12 +32,12 @@ def forward(self, st, positions, hidden_states, output=None):
         has_gate=True,
     )
     q = q.reshape(n, heads, 256)
-    k = k.reshape(n, 2, 256)
-    v = v.reshape(n, 2, 256)
+    k = k.reshape(n, kv_heads, 256)
+    v = v.reshape(n, kv_heads, 256)
     opts = {
         "input_layout": "TND",
         "num_query_heads": heads,
-        "num_key_value_heads": 2,
+        "num_key_value_heads": kv_heads,
         "softmax_scale": self.attn.impl.scale,
     }
     fia = torch_npu.npu_fused_infer_attention_score_v2
@@ -68,7 +66,7 @@ def forward(self, st, positions, hidden_states, output=None):
             from vllm_gr.ops.npu import beam_ops
 
             bt, pl, step = st.xattention_metadata
-            keys, values = [u.view(-1, st.xattention_page_size, 2, 256) for u in (pk, pv)]
+            keys, values = [u.view(-1, st.xattention_page_size, kv_heads, 256) for u in (pk, pv)]
             o = beam_ops.x_attention(
                 q.contiguous(),
                 keys,
@@ -82,10 +80,5 @@ def forward(self, st, positions, hidden_states, output=None):
             )
         else:
             o = reference_decode(q, pk, pv, k, v, self.attn.impl.scale)
-    result = linear(
-        o.reshape(n, heads * 256) * gate.sigmoid().reshape(n, heads * 256), self.o_proj.weight
-    )
-    if output is None:
-        return result
-    output.copy_(result)
-    return output
+    gated = o.reshape(n, heads * 256) * gate.sigmoid().reshape(n, heads * 256)
+    return projections.output(self.o_proj, st, gated, output)

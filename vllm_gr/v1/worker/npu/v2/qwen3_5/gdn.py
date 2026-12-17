@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Dense GDN using the registered Ascend backend and per-beam state."""
+"""Gated DeltaNet for all local Qwen3.5 heads, with parent-indexed Beam history."""
 
 import torch
-from torch.nn.functional import linear
 from vllm_ascend.attention.gdn import (
     PAD_SLOT_ID,
     DeviceOperator,
@@ -14,33 +13,28 @@ from vllm_ascend.attention.gdn import (
 )
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
+from . import projections
 from .beam_state import select_parents
 
 
 def forward(self, st, hidden_states, output=None):
     name = self.prefix
     st.seen.add(name)
-    x = hidden_states
-    n = x.shape[0]
-    if self.gqa_interleaved_layout or self.conv1d.bias is not None:
-        raise ValueError("Expected non-interleaved GDN without convolution bias")
+    qkvz, gates, wc = projections.gdn(self, st, hidden_states)
+    n = qkvz.shape[0]
+    if n != st.total_rows:
+        raise RuntimeError("GDN input does not contain all token rows")
     layout = st.layout
-    width = layout.value_dim
-    conv_dim = layout.conv_dim
-    if tuple(self.in_proj_qkvz.weight.shape) != (conv_dim + width, layout.hidden) or tuple(
-        self.in_proj_ba.weight.shape
-    ) != (2 * layout.v_heads, layout.hidden):
-        raise ValueError("Unexpected GDN projection layout")
-    qkv, z = linear(x, self.in_proj_qkvz.weight).split([conv_dim, width], -1)
-    b, a = linear(x, self.in_proj_ba.weight).chunk(2, -1)
+    k_width, v_width = layout.key_dim, layout.value_dim
+    qkv, z = qkvz.split([layout.conv_dim, v_width], -1)
+    b, a = gates.chunk(2, -1)
     g, beta = DeviceOperator.fused_gdn_gating(
         self.A_log, a.contiguous(), b.contiguous(), self.dt_bias
     )
-    wc = self.conv1d.weight.view(conv_dim, 4).T.contiguous()
     qkv = qkv.contiguous()
     if st.prefill:
-        conv = x.new_zeros((1, 3, conv_dim))
-        state = x.new_zeros((1, layout.v_heads, 128, 128), dtype=self.kv_cache[1].dtype)
+        conv = hidden_states.new_zeros((1, 3, layout.conv_dim))
+        state = hidden_states.new_zeros((1, layout.v_heads, 128, 128), dtype=self.kv_cache[1].dtype)
     else:
         conv, state = (select_parents(v, st.all_parents) for v in st.gdn[name])
     if st.prefill:
@@ -69,7 +63,9 @@ def forward(self, st, hidden_states, output=None):
             null_block_id=-1,
             out=torch.empty_like(qkv),
         )
-    q, k, v = [u.reshape(1, n, -1, 128).contiguous() for u in y.split([2048, 2048, width], -1)]
+    q, k, v = [
+        u.reshape(1, n, -1, 128).contiguous() for u in y.split([k_width, k_width, v_width], -1)
+    ]
     if st.prefill:
         o, h = chunk_gated_delta_rule(
             q=q,
@@ -78,9 +74,9 @@ def forward(self, st, hidden_states, output=None):
             g=g,
             beta=beta,
             initial_state=state,
-            output_final_state=True,
             cu_seqlens=st.query_start,
             prebuilt_meta=st.prefill_chunk,
+            output_final_state=True,
             head_first=False,
             use_qk_l2norm_in_kernel=True,
         )
@@ -99,8 +95,5 @@ def forward(self, st, hidden_states, output=None):
         )
     if not st.is_last:
         st.gdn[name] = (conv, state)
-    norm = self.norm(o.reshape(-1, 128), z.reshape(-1, 128)).reshape(n, width)
-    if output is None:
-        output = torch.empty_like(hidden_states)
-    output.copy_(linear(norm, self.out_proj.weight))
-    return output
+    norm = self.norm(o.reshape(-1, 128), z.reshape(-1, 128)).reshape(n, v_width)
+    return projections.output(self.out_proj, st, norm, output)

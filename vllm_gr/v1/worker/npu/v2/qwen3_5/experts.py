@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Bind local expert routing only during construction of this Worker model."""
+"""Bind replicated Qwen3.5 experts only while constructing the worker model."""
 
 from contextlib import contextmanager
 from functools import cache, wraps

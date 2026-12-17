@@ -313,8 +313,8 @@ Risk: `medium`; process roles: `main`, `engine_core`, `worker`
 
 Scope: `backend`; backend ID: `ascend`
 
-With `gr_replicate_experts=True`, the multi-rank Qwen3.5 MoE loader
-temporarily binds the constructors
+With `gr_replicate_experts=True`, the multi-rank Qwen3.5 MoE loader in
+`vllm_gr/v1/worker/npu/v2/qwen3_5/experts.py` temporarily binds the constructors
 `qwen3_next.FusedMoEFactory`, `qwen3_next.Qwen3NextMLP` (shared branch),
 `qwen3_5.VocabParallelEmbedding` and `qwen3_5.ParallelLMHead` during loading.
 The TP loader shards attention projections. Experts and vocabulary

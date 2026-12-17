@@ -72,17 +72,14 @@ class Qwen35MoESpec:
     def model_load_context(self):
         if not self.parallel.replicated_experts:
             return nullcontext()
-        from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.experts import replicated_layers
+        from vllm_gr.v1.worker.npu.v2.qwen3_5.experts import replicated_layers
 
         return replicated_layers()
 
     def create_state(self, config: Any) -> BeamStageState:
-        if self.parallel.tp_size == 1:
-            from vllm_gr.v1.worker.npu.v2.qwen3_5.layout import MOE_35B
-            from vllm_gr.v1.worker.npu.v2.qwen3_5.state import HybridState
-
-            return HybridState(config, MOE_35B)
         from vllm_gr.v1.worker.npu.v2.parallel.collectives import TensorParallelContext
-        from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.state import TPState
+        from vllm_gr.v1.worker.npu.v2.qwen3_5.layout import MOE_35B
+        from vllm_gr.v1.worker.npu.v2.qwen3_5.state import HybridState
 
-        return TPState(config, TensorParallelContext(self.parallel))
+        tp = TensorParallelContext(self.parallel) if self.parallel.tp_size > 1 else None
+        return HybridState(config, MOE_35B, tp=tp)

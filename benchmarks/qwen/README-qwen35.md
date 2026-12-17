@@ -69,7 +69,12 @@ The SP counts describe rows at normalization and MoE. Attention operates on
 all rows for each rank's heads. Neighboring ranks share a KV head when TP
 exceeds two. SP does not create independent Beam searches.
 
-GQA Decode uses XAttention by default. With replicated experts, GDN packs
+Dense and MoE models use the same GDN and GQA kernels on one or more ranks.
+The Qwen3.5 layout records the local head counts. The projection helpers
+choose local linear operations, native TP layers or fused collectives.
+A single NPU needs no distributed group.
+
+GQA Decode on the MoE launcher uses XAttention by default. With replicated experts, GDN packs
 the Decode projections. With SP enabled as well, Prefill fuses AllGather
 with the input projection.
 

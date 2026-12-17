@@ -68,11 +68,11 @@ def test_scoped_attention(override: bool, fail: bool) -> None:
 def test_graph_stage_ownership(size: int, split: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.platforms.ascend.beam.parallel import MoEParallelPolicy
     from vllm_gr.v1.worker.npu.v2.parallel.collectives import TensorParallelContext
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.layout import MOE_35B
     from vllm_gr.v1.worker.npu.v2.qwen3_5.state import HybridState
-    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.state import TPState
 
     if size == 1:
-        graph = HybridState(None)
+        graph = HybridState(None, MOE_35B)
     else:
         group = SimpleNamespace(
             world_size=size,
@@ -80,9 +80,15 @@ def test_graph_stage_ownership(size: int, split: bool, monkeypatch: pytest.Monke
             all_gather=lambda value, dim: torch.arange(size).view(-1, 1),
         )
         monkeypatch.setattr("vllm.distributed.get_tp_group", lambda: group)
-        graph = TPState(
-            None, TensorParallelContext(MoEParallelPolicy(size, split, replicated_experts=True))
+        graph = HybridState(
+            None,
+            MOE_35B,
+            tp=TensorParallelContext(MoEParallelPolicy(size, split, replicated_experts=True)),
         )
+    assert graph.layout.q_heads == 16 // size
+    assert graph.layout.kv_heads == max(1, 2 // size)
+    assert graph.layout.k_heads == 16 // size and graph.layout.v_heads == 32 // size
+    assert graph.layout.conv_dim == 8192 // size
     graph.expected_layers = (0, 0, 0)
     monkeypatch.setenv(graph.xattention_flag, "1")
     factor = size if split else 1

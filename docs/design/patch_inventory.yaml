@@ -303,7 +303,7 @@ patches:
   contract: native-ascend-allocator-cleanup
   removal_condition: TorchNPU implements the native torch.accelerator DeviceAllocator contract
 - id: GR-PATCH-024
-  owner: vllm_gr/v1/worker/npu/v2/qwen3_5_moe/experts.py
+  owner: vllm_gr/v1/worker/npu/v2/qwen3_5/experts.py
   scope: backend
   backend_id: ascend
   installer: replicated_layers

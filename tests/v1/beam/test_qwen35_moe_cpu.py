@@ -23,6 +23,8 @@ from vllm_gr.v1.worker.npu.v2.qwen3_5.beam_state import (
     scoped_attention,
     xattention_decode_metadata,
 )
+from vllm_gr.v1.worker.npu.v2.qwen3_5.layout import DENSE_08, MOE_35B
+from vllm_gr.v1.worker.npu.v2.qwen3_5.weights import GDNWeights
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
@@ -198,7 +200,7 @@ def test_capture_rewinds_moe_index_on_failure() -> None:
 def test_factory_restores_after_load_failure() -> None:
     from concurrent.futures import ThreadPoolExecutor
 
-    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.experts import _bind_factory
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.experts import _bind_factory
 
     def factory(**kwargs: object) -> dict[str, object]:
         return kwargs
@@ -214,7 +216,7 @@ def test_factory_restores_after_load_failure() -> None:
 
 
 def test_replicated_moe_preserves_rank_local_rows(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe import experts
+    from vllm_gr.v1.worker.npu.v2.qwen3_5 import experts
 
     class Runner:
         def _maybe_reduce_final_output(self, *args: object) -> torch.Tensor:
@@ -276,7 +278,7 @@ def test_replicated_moe_preserves_rank_local_rows(monkeypatch: pytest.MonkeyPatc
 def test_replicated_layers_are_scoped_to_loading_thread() -> None:
     from concurrent.futures import ThreadPoolExecutor
 
-    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.experts import _replicate
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.experts import _replicate
 
     def create(**kwargs: object) -> dict[str, object]:
         return kwargs
@@ -377,10 +379,11 @@ def test_decoder_parallel_contract(
 
 
 def test_projections_use_parallel_linears(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe import projections
+    from vllm_gr.v1.worker.npu.v2.qwen3_5 import projections
 
     x = torch.arange(8).reshape(2, 4)
     layer = NS(
+        prefix="linear.0",
         qkv_proj=Mock(return_value=(x, None)),
         in_proj_qkvz=Mock(return_value=(x, None)),
         in_proj_ba=Mock(return_value=(x, None)),
@@ -388,21 +391,25 @@ def test_projections_use_parallel_linears(monkeypatch: pytest.MonkeyPatch) -> No
     )
     group = NS(world_size=4, rank_in_group=0)
     monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: group))
-    state = NS(tp=collectives.TensorParallelContext(MoEParallelPolicy(4, False)), prefill=False)
+    state = NS(
+        tp=collectives.TensorParallelContext(MoEParallelPolicy(4, False)),
+        prefill=False,
+        gdn_weights={"linear.0": GDNWeights(x, x, x)},
+    )
     assert projections.gqa(layer, state, x) is x
-    qkvz, ba = projections.gdn(layer, state, x)
-    assert qkvz is x and ba is x
+    qkvz, ba, conv = projections.gdn(layer, state, x)
+    assert qkvz is x and ba is conv is x
     target = torch.empty_like(x)
     assert projections.output(layer.out_proj, state, x, target) is target
     torch.testing.assert_close(target, x)
-    for proj in vars(layer).values():
+    for proj in (layer.qkv_proj, layer.in_proj_qkvz, layer.in_proj_ba, layer.out_proj):
         proj.assert_called_once_with(x)
 
 
 def test_gqa_prefill_tracks_layer_and_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
     from importlib.util import module_from_spec, spec_from_file_location
 
-    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe import projections
+    from vllm_gr.v1.worker.npu.v2.qwen3_5 import projections
 
     # Load the NPU-only kernel with CPU stand-ins without caching a fake
     # torch_npu in the real GQA module for subsequent tests.
@@ -423,7 +430,7 @@ def test_gqa_prefill_tracks_layer_and_prefix(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: group))
     tp = collectives.TensorParallelContext(MoEParallelPolicy(4, True))
     state = NS(
-        layout=tp.layout,
+        layout=MOE_35B.for_rank(tp.layout),
         tp=tp,
         total_rows=tokens,
         prefill=True,
@@ -493,7 +500,7 @@ def test_bad_shards() -> None:
 
 @pytest.mark.parametrize("size", [2, 4, 8])  # type: ignore[misc]
 def test_tp_weights_are_not_sharded_twice(size: int) -> None:
-    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.weights import gdn_weights, gqa_weights
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.weights import gdn_weights, gqa_weight
 
     def rows(n: int) -> torch.Tensor:
         return torch.arange(n, dtype=torch.int16)[:, None].expand(n, 2048)
@@ -510,26 +517,25 @@ def test_tp_weights_are_not_sharded_twice(size: int) -> None:
         o_proj=NS(weight=rows(4096 // size).T),
     )
     layout = ParallelLayout(size, size - 1, True)
-    qkvz, gates, conv, al, dt, wo = gdn_weights(layer, layout)
-    assert qkvz is layer.in_proj_qkvz.weight and gates is layer.in_proj_ba.weight
-    assert conv.shape == (4, 8192 // size) and conv.is_contiguous()
-    assert al is layer.A_log and dt is layer.dt_bias and wo is layer.out_proj.weight
-    qkv, out = gqa_weights(layer, layout)
-    assert qkv is layer.qkv_proj.weight and out is layer.o_proj.weight
+    local = MOE_35B.for_rank(layout)
+    weights = gdn_weights(layer, local, layout)
+    assert weights.qkvz is layer.in_proj_qkvz.weight and weights.ba is layer.in_proj_ba.weight
+    assert weights.conv.shape == (4, 8192 // size) and weights.conv.is_contiguous()
+    assert gqa_weight(layer, local) is layer.qkv_proj.weight
     layer.in_proj_ba.weight = rows(64)
     with pytest.raises(ValueError, match="BA projection"):
-        gdn_weights(layer, layout)
+        gdn_weights(layer, local, layout)
     layer.disable_tp_for_ba_proj = True
     for rank in range(size):
-        gates = gdn_weights(layer, ParallelLayout(size, rank, True))[1]
+        gates = gdn_weights(layer, local, ParallelLayout(size, rank, True)).ba
         expected = torch.arange(32).chunk(size)[rank]
         assert torch.equal(gates[:, 0], torch.cat([expected, expected + 32]))
     layer.in_proj_qkvz.weight = rows(12288)
     layer.qkv_proj.weight = rows(9216)
     with pytest.raises(ValueError, match="GDN TP"):
-        gdn_weights(layer, layout)
+        gdn_weights(layer, local, layout)
     with pytest.raises(ValueError, match="GQA TP"):
-        gqa_weights(layer, layout)
+        gqa_weight(layer, local)
 
 
 def test_shared_xattention_pages() -> None:
@@ -598,7 +604,7 @@ def test_fuse_only_sp_prefill(size: int, monkeypatch: pytest.MonkeyPatch) -> Non
     expected = gathered @ weight.t()
     fused = Mock(return_value=(expected, gathered))
     monkeypatch.setitem(sys.modules, "torch_npu", NS(npu_all_gather_base_mm=fused))
-    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe import projections
+    from vllm_gr.v1.worker.npu.v2.qwen3_5 import projections
 
     group = NS(world_size=size, rank_in_group=0)
     monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: group))
@@ -612,7 +618,8 @@ def test_fuse_only_sp_prefill(size: int, monkeypatch: pytest.MonkeyPatch) -> Non
     tp = collectives.TensorParallelContext(MoEParallelPolicy(size, True, replicated_experts=True))
     monkeypatch.setitem(vars(tp), "comm_name", "group")
     layer = NS(attn=NS(layer_name="test"), qkv_proj=Mock(return_value=(expected, None)))
-    state = NS(tp=tp, prefill=True, shards={"test": {"_gqaw": (weight, None)}})
+    state = NS(tp=tp, prefill=True, layout=MOE_35B.for_rank(tp.layout))
+    monkeypatch.setattr(projections, "gqa_weight", lambda *args: weight)
     assert projections.gqa(layer, state, hidden) is expected
     assert fused.call_args.args[2:] == ("group", size)
     gather.assert_not_called()
@@ -649,3 +656,79 @@ def test_full_input_has_one_reduction(
     group.world_size = 2
     with pytest.raises(ValueError, match="communicator size"):
         collectives.TensorParallelContext(policy)
+
+
+@pytest.mark.parametrize("dense", [True, False])  # type: ignore[misc]
+def test_single_device_attention_projections(dense: bool) -> None:
+    """Single-card inference requires neither HCCL nor a replicated expert backend."""
+    from vllm_gr.v1.worker.npu.v2.qwen3_5 import projections
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.state import HybridState
+
+    layout = DENSE_08 if dense else MOE_35B
+    state = HybridState(None, layout)
+    state.prefill = True
+    assert state.tp is None
+    assert layout.for_rank(ParallelLayout(1, 0, False)) == layout
+
+    # Real projection dimensions, without allocating the full weights on host.
+    def tensor(*shape: int) -> torch.Tensor:
+        return torch.empty(*shape, device="meta")
+
+    n = 3
+    x = tensor(n, layout.hidden)
+    layer = NS(
+        prefix="linear.0",
+        qkv_proj=NS(weight=tensor(layout.gated_qkv, layout.hidden)),
+        o_proj=NS(weight=tensor(layout.hidden, layout.q_heads * 256)),
+        in_proj_qkvz=NS(weight=tensor(layout.conv_dim + layout.value_dim, layout.hidden)),
+        in_proj_ba=NS(weight=tensor(2 * layout.v_heads, layout.hidden)),
+        conv1d=NS(weight=tensor(layout.conv_dim, 1, 4), bias=None),
+        A_log=tensor(layout.v_heads),
+        dt_bias=tensor(layout.v_heads),
+        out_proj=NS(weight=tensor(layout.hidden, layout.value_dim)),
+        gqa_interleaved_layout=False,
+    )
+    assert projections.gqa(layer, state, x).shape == (n, 5120 if dense else 9216)
+    qkvz, ba, conv = projections.gdn(layer, state, x)
+    assert qkvz.shape == (n, 8192 if dense else 12288)
+    assert ba.shape == (n, 32 if dense else 64)
+    assert conv.shape == (4, 6144 if dense else 8192)
+    assert (
+        projections.output(layer.out_proj, state, tensor(n, layout.value_dim), None).shape
+        == x.shape
+    )
+    state.prefill = False
+    assert projections.gdn(layer, state, x)[2] is conv
+
+
+def test_replicated_gdn_fused_prefill_and_packed_decode() -> None:
+    from vllm_gr.v1.worker.npu.v2.qwen3_5 import projections
+
+    hidden = torch.arange(6, dtype=torch.float32).view(2, 3)
+    full = hidden.repeat(4, 1)
+    weights = GDNWeights(torch.randn(8, 3), torch.randn(2, 3), torch.randn(4, 6))
+    qkvz = full @ weights.qkvz.t()
+    ba = full @ weights.ba.t()
+    tp = NS(
+        policy=MoEParallelPolicy(4, True, replicated_experts=True),
+        gather_matmul=Mock(return_value=(qkvz, full)),
+        gather_input=Mock(return_value=full),
+    )
+    state = NS(tp=tp, prefill=True, gdn_weights={"gdn": weights})
+    layer = NS(prefix="gdn")
+    a, b, c = projections.gdn(layer, state, hidden)
+    assert a is qkvz and c is weights.conv
+    torch.testing.assert_close(b, ba)
+    tp.gather_matmul.assert_called_once_with(hidden, weights.qkvz, keep_input=True)
+    tp.gather_input.assert_not_called()
+    assert "packed" not in vars(weights)
+    state.prefill = False
+    a, b, c = projections.gdn(layer, state, hidden)
+    tp.gather_input.assert_called_once_with(hidden)
+    torch.testing.assert_close(a, qkvz)
+    torch.testing.assert_close(b, ba)
+    assert "packed" in vars(weights)
+    packed = weights.packed
+    projections.gdn(layer, state, hidden)
+    assert weights.packed is packed
+    tp.gather_matmul.assert_called_once()
