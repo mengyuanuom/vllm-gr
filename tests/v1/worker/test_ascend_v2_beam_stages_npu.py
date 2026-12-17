@@ -12,9 +12,9 @@ import pytest
 import torch
 from msgspec.structs import replace
 
-from tests.helpers.beam_requests import make_multi_batch_request
+from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
 from vllm_gr.config import GRConfig
-from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest, BeamSequenceColumns
 from vllm_gr.v1.beam.dispatch import (
     GRDeviceStateRef,
     GRRetireMetadata,
@@ -238,3 +238,125 @@ def test_advance_rejects_inconsistent_or_insufficient_candidates() -> None:
             advance_beams(None, ids, probs, mask, batch_size=2, output_width=2)
     with pytest.raises(ValueError, match="Not enough parent candidates"):
         advance_beams(None, tokens, scores, valid, batch_size=2, output_width=4)
+
+
+@pytest.mark.parametrize(("length", "width"), [(3, 4), (10240, 128)])
+def test_hybrid_and_paged_beam_share_search(
+    monkeypatch: pytest.MonkeyPatch, length: int, width: int
+) -> None:
+    """Feed identical local logits through both stage paths without loading a model."""
+    pytest.importorskip("vllm_ascend")
+    from contextlib import nullcontext
+
+    from vllm_ascend import ascend_forward_context
+
+    from vllm_gr.constraints.backend import ConstraintOutput
+    from vllm_gr.platforms.ascend.beam.base import BeamStageInputs
+    from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.adapter import Qwen35Adapter
+
+    monkeypatch.setattr(
+        ascend_forward_context, "set_ascend_forward_context", Mock(return_value=nullcontext())
+    )
+    prompt = [1] * (length - 1) + [3]
+    request = make_batch_request(prompt_token_ids=prompt)
+    request = replace(
+        request,
+        beam_params=replace(request.beam_params, beam_width=width),
+        output_options=replace(request.output_options, num_return_sequences=width),
+    )
+    rid = request.items[0].request.request_id
+    config = GRConfig(npu_xllm_beam_decision=False)
+    stages: list[BeamStageInputs] = []
+    adapter = Qwen35Adapter()
+    parents: list[torch.Tensor] = []
+    graph = SimpleNamespace(
+        forward=lambda *_: nullcontext(),
+        run=lambda model, ids, pos: ids[-1:, None] if ids.numel() == length else ids[:, None],
+        set_parents=lambda tokens, indices: parents.append(indices.clone()),
+    )
+    monkeypatch.setattr(adapter, "_create_graph", lambda _: graph)
+    original = adapter.forward_stage
+
+    def record(model: Any, cfg: Any, stage: BeamStageInputs) -> torch.Tensor:
+        stages.append(stage)
+        return original(model, cfg, stage)
+
+    monkeypatch.setattr(adapter, "forward_stage", record)
+
+    def select(logits: torch.Tensor, meta: Any, tries: Any) -> ConstraintOutput:
+        assert meta.top_k == width
+        ids = logits.int() * width + torch.arange(width, dtype=torch.int32)
+        # Deliberately retain siblings of the same parent.
+        scores = -torch.arange(ids.numel(), dtype=torch.float32).reshape_as(ids)
+        return ConstraintOutput(ids, scores, torch.ones_like(ids, dtype=torch.bool))
+
+    def run(hybrid: bool) -> Any:
+        native = SimpleNamespace(
+            device=torch.device("cpu"),
+            vllm_config=None,
+            get_model=lambda: SimpleNamespace(compute_logits=lambda hidden: hidden.float()),
+        )
+        runtime = AscendBeamRuntime(native, config)
+        if not hybrid:
+            monkeypatch.setattr(
+                runtime,
+                "execute_step",
+                lambda *a, **kw: SimpleNamespace(logits=torch.tensor([[3.0]])),
+            )
+            states = {rid: SimpleNamespace(block_ids=tuple(range((length + 127) // 128)))}
+            monkeypatch.setattr(runtime, "prepare_inputs", lambda *a, **kw: (states, None))
+            monkeypatch.setattr(runtime, "_forward", lambda ids, *a, **kw: ids[:, None].float())
+            runtime.kv_cache = SimpleNamespace(
+                caches={"layer": torch.zeros(2, 82, 128, 1, 8)},
+                block_size=128,
+                apply_scheduler_updates=Mock(),
+            )
+        backend = SimpleNamespace(
+            info=SimpleNamespace(table_metadata=SimpleNamespace(trie_count=1)),
+            select_for_rows=select,
+        )
+        beam = AscendBeamExecution(
+            runtime, config, {}, backend, adapter=adapter if hybrid else None
+        )
+        monkeypatch.setattr(beam, "_copy_terminal", lambda packed: (packed.clone(), Mock()))
+        for index in range(3):
+            frame = _frame(request, index)
+            if not index:
+                frame.scheduled_new_reqs = [
+                    SimpleNamespace(
+                        req_id=rid,
+                        num_computed_tokens=0,
+                        replay_start=0,
+                        prompt_token_ids=prompt,
+                        prefill_token_ids=prompt,
+                    )
+                ]
+            beam.execute(frame)
+            output = beam.sample()
+        result = output.get_output().gr_worker_results[request.batch_id].terminal_result
+        beam.assert_drained()
+        assert result.failure is None
+        return result.output.items[0].sequences
+
+    expected = run(False)
+    actual = run(True)
+    # Beam128 uses the compact transport. Equality also checks the exact FP32 score bytes.
+    assert actual == expected
+    if isinstance(actual, BeamSequenceColumns):
+        assert actual.count == width and actual.steps == 3
+        assert actual.cumulative_logprobs is not None and actual.parent_beam_indices is not None
+    else:
+        assert len(actual) == width
+    assert [stage.positions.tolist() for stage in stages] == [
+        list(range(length)),
+        [length] * width,
+        [length + 1] * width,
+    ]
+    assert [stage.input_ids.tolist() for stage in stages] == [
+        prompt,
+        list(range(3 * width, 4 * width)),
+        list(range(3 * width**2, 3 * width**2 + width)),
+    ]
+    assert len(parents) == 2 and not any(t.any() for t in parents)

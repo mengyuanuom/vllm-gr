@@ -24,6 +24,16 @@ def main():
     if cards not in (1, 2, 4, 8) or mode not in ("tp", "tp_sp"):
         raise ValueError("Expected Q35_CARDS=1/2/4/8 and Q35_PARALLEL=tp/tp_sp")
     print("Q35_CONFIG", "TP", cards, "SP", cards if mode == "tp_sp" else 1)
+    length = int(os.environ.get("Q35_INPUT_LEN", "10240"))
+    width = int(os.environ.get("Q35_BEAM_WIDTH", "128"))
+    if not 2 <= length <= 10240 or not 1 <= width <= 128:
+        raise ValueError("Expected 2..10240 input tokens and a fixed width of 1..128")
+    if mode == "tp_sp" and (length % cards or width % cards):
+        raise ValueError("SP needs equal nonempty prompt and Beam shards")
+    xa_flag = "GR_QWEN3_5_XATTENTION" if cards == 1 else "VLLM_GR_QWEN35_XATTENTION"
+    if os.environ.get(xa_flag) == "1" and (length % 128 or width != 128):
+        raise ValueError("XAttention 128 requires a page-aligned prompt and Beam128")
+    print("Q35_INPUT", length, "BEAM", width)
     art = Path(os.environ["Q35_ARTIFACT"]).resolve()
     m = json.loads((art / "qwen-sid-map.json").read_text())
     table = {
@@ -37,15 +47,15 @@ def main():
         "beam_graph_enabled": False,
         "prefill_graph_enabled": False,
         "worker_decision": True,
-        "beam_width": [128] * 3,
-        "candidate_width": [128] * 3,
+        "beam_width": [width] * 3,
+        "candidate_width": [width] * 3,
         "max_decode_steps": 3,
         "constraint_mode": "table",
         "constraint_table": table,
         "beam_batch_sizes": [1],
     }
     params = BeamSearchParams(
-        beam_width=128,
+        beam_width=width,
         max_tokens=5,
         temperature=0.0,
         ignore_eos=True,
@@ -53,7 +63,7 @@ def main():
         begin_token=m["begin_token"],
         end_token=m["end_token"],
     )
-    prompt = random.Random(42).choices(range(1000, 100000), k=10239)
+    prompt = random.Random(42).choices(range(1000, 100000), k=length - 1)
     with GRLLM(
         additional_config={"multistream_overlap_shared_expert": True},
         model=os.environ["Q35_MODEL"],
@@ -85,7 +95,7 @@ def main():
             ].sequences
             ms = (time.perf_counter() - t) * 1000
             beams = [(list(s.tokens[-5:]), float(s.cum_logprob)) for s in out]
-            assert len({tuple(x) for x, y in beams if y > -1e10}) == 128
+            assert len({tuple(x) for x, y in beams if y > -1e10}) == width
             print("Q34_RESULT", json.dumps({"run": i, "e2e_ms": ms, "beams": beams}))
             if i >= 0:
                 times.append(ms)

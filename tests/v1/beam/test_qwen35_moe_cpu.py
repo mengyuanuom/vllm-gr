@@ -17,11 +17,11 @@ from vllm_gr.platforms.ascend.beam.registry import resolve_beam_adapter
 from vllm_gr.v1.beam.capabilities import BeamCapabilities
 from vllm_gr.v1.worker.npu.v2.parallel import collectives
 from vllm_gr.v1.worker.npu.v2.parallel.layout import ParallelLayout
+from vllm_gr.v1.worker.npu.v2.parallel.partition import BeamPartition
 from vllm_gr.v1.worker.npu.v2.qwen3_5.beam_state import (
     scoped_attention,
     xattention_decode_metadata,
 )
-from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.partition import BeamPartition
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 

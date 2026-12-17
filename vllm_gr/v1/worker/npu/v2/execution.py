@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
     from vllm.v1.core.sched.output import SchedulerOutput
 
+    from vllm_gr.platforms.ascend.beam.base import BeamModelAdapter, BeamStageInputs
+
     from .beam_state import BeamState
 
 logger = init_logger(__name__)
@@ -386,6 +388,56 @@ class AscendBeamRuntime:
         host = np.fromiter(values, dtype=np_dtype, count=len(values))
         return torch.from_numpy(host).to(self.device)
 
+    def prepare_cold_prompt(self, frame, view):
+        """Hybrid caches use one complete prompt without paged KV block tables."""
+        (req,) = frame.scheduled_new_reqs
+        (length,) = view.num_prompt_tokens_by_request
+        if (
+            req.req_id != view.request_ids[0]
+            or req.num_computed_tokens
+            or req.replay_start
+            or len(req.prefill_token_ids) != length
+            or frame.num_scheduled_tokens[req.req_id] != length
+        ):
+            raise ValueError("Hybrid Beam requires one complete cold Prefill")
+        return self._upload_ints(req.prefill_token_ids, torch.int32), torch.arange(
+            length, device=self.device
+        )
+
+    def _project_logits(self, selected, logits_projection):
+        logits = (
+            self.get_model().compute_logits(selected)
+            if logits_projection is None
+            else logits_projection(selected)
+        )
+        if logits is None:
+            raise RuntimeError("Ascend model did not produce logits")
+        return logits
+
+    def forward_adapter(
+        self, adapter: BeamModelAdapter, stage: BeamStageInputs, *, logits_projection=None
+    ) -> torch.Tensor:
+        """Run hybrid attention under the worker context, retaining the normal LM head."""
+        from vllm.config import CUDAGraphMode
+        from vllm_ascend.ascend_forward_context import set_ascend_forward_context
+
+        model = self.get_model()
+        with set_ascend_forward_context(
+            {},
+            self.vllm_config,
+            num_tokens=stage.input_ids.numel(),
+            model_instance=model,
+            aclgraph_runtime_mode=CUDAGraphMode.NONE,
+            skip_compiled=True,
+        ):
+            hidden = adapter.forward_stage(model, self.vllm_config, stage)
+            logits = self._project_logits(hidden, logits_projection)
+        partition = adapter.partition
+        rows = stage.view.num_execution_rows if partition is None else partition.rows
+        if logits.shape[0] != rows:
+            raise RuntimeError("Beam rank-local logit shape mismatch")
+        return logits
+
     def _forward(
         self,
         token_ids: tuple[int, ...] | torch.Tensor,
@@ -450,14 +502,7 @@ class AscendBeamRuntime:
                     input_ids, position_ids, metadata, compile_only=compile_only
                 )
             selected = hidden if indices is None else hidden.index_select(0, indices)
-            logits = (
-                self.get_model().compute_logits(selected)
-                if logits_projection is None
-                else logits_projection(selected)
-            )
-        if logits is None:
-            raise RuntimeError("Single-rank Ascend model did not produce logits")
-        return logits
+            return self._project_logits(selected, logits_projection)
 
     def execute_step(
         self,

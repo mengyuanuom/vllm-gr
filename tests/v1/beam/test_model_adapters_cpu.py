@@ -88,9 +88,9 @@ def test_worker_graph_isolation_and_reset(config: NS) -> None:
     assert spec is not None
     first, second = spec.create(), spec.create()
     assert first is not second
-    from vllm_gr.v1.worker.npu.v2.qwen3_5.graph import DenseGraph
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.graph import HybridGraph
 
-    first.graph = DenseGraph(config)
+    first.graph = HybridGraph(config)
     parents = torch.tensor([2, 2, 0, 1])
     first.set_parents(torch.zeros_like(parents), parents)
     torch.testing.assert_close(first.graph.parents, parents)

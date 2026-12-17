@@ -10,7 +10,7 @@ import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_gr.constraints.backend import ConstraintMetadata
-from vllm_gr.platforms.ascend.beam.base import BeamModelAdapter
+from vllm_gr.platforms.ascend.beam.base import BeamModelAdapter, BeamStageInputs
 from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
@@ -100,13 +100,13 @@ class AscendBeamExecution:
         self.beams = None
         self.suffix = None
         self._suffix_scratch = None
-        self._temperatures = None
-        self._prefix_lens = None
+        self._temperatures: torch.Tensor | None = None
+        self._prefix_lens: torch.Tensor | None = None
         self._decode_positions: tuple[torch.Tensor, ...] = ()
         self._decode_step_tensor = None
         self._beam_slots = None
         self._prompt_block_rows = ()
-        self._decode_block_table = None
+        self._decode_block_table: torch.Tensor | None = None
         self.trie_ids: tuple[int, ...] = ()
         self.request_ids: tuple[str, ...] = ()
         self.last_retirement: GRRetireMetadata | None = None
@@ -207,25 +207,7 @@ class AscendBeamExecution:
                     self._active_backend = self.constraint_backend
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
                 self._prepare_session_inputs(metadata, view)
-            if self.adapter is not None:
-                logits = self.adapter.forward_stage(self, frame, metadata, view)
-            elif metadata.kind is GRStageKind.PREFILL:
-                cached_tokens = metadata.user_kv_cached_tokens
-                result = self.runner.execute_step(
-                    frame,
-                    decode_token_ids={},
-                    logits_projection=self._projection(metadata.stage_index),
-                    output_request_ids=view.request_ids,
-                    prepare_prefix_table=(
-                        self._prepare_prefix_table if self._prefix_lens is not None else None
-                    ),
-                    user_kv_prefill=(
-                        (cached_tokens, metadata.num_prompt_tokens)
-                        if cached_tokens is not None
-                        else None
-                    ),
-                )
-                logits = result.logits
+                logits = self._prefill(frame, metadata, view)
             else:
                 logits = self._decode(frame, metadata, view)
             self.pending = metadata, view, logits
@@ -245,6 +227,34 @@ class AscendBeamExecution:
         except BaseException:
             self._failed = True
             raise
+
+    def _prefill(self, frame, metadata, view):
+        if self.adapter is not None:
+            tokens, positions = self.runner.prepare_cold_prompt(frame, view)
+            return self._model_stage(metadata, view, tokens, positions)
+
+        cached_tokens = metadata.user_kv_cached_tokens
+        return self.runner.execute_step(
+            frame,
+            decode_token_ids={},
+            logits_projection=self._projection(metadata.stage_index),
+            output_request_ids=view.request_ids,
+            prepare_prefix_table=(
+                self._prepare_prefix_table if self._prefix_lens is not None else None
+            ),
+            user_kv_prefill=(
+                (cached_tokens, metadata.num_prompt_tokens) if cached_tokens is not None else None
+            ),
+        ).logits
+
+    def _model_stage(self, metadata, view, tokens, positions):
+        assert self.adapter is not None
+        stage = BeamStageInputs(
+            view, tokens, positions, metadata.is_last_stage, self._active_backend is not None
+        )
+        return self.runner.forward_adapter(
+            self.adapter, stage, logits_projection=self._projection(metadata.stage_index)
+        )
 
     def _prepare_session_inputs(self, metadata, view):
         params = metadata.beam_params
@@ -314,16 +324,20 @@ class AscendBeamExecution:
 
     def _decode(self, frame, metadata, view):
         runner = self.runner
-        cache = runner.kv_cache
         if self.beams is None or self.beams.width != view.input_width:
             raise RuntimeError("GR Decode has no matching previous device state")
+        step = metadata.decode_step
+        tokens = self.beams.latest_token_ids.reshape(-1).contiguous()
+        positions = self._decode_positions[step]
+        if self.adapter is not None:
+            return self._model_stage(metadata, view, tokens.to(torch.int32), positions)
+        cache = runner.kv_cache
         # Only logical progress is sent to vLLM. Placeholders never enter
         # model inputs or the paged prompt cache.
         states, _ = runner.prepare_inputs(
             frame, decode_token_ids=dict.fromkeys(view.request_ids, 0)
         )
         cache.apply_scheduler_updates(frame)
-        step = metadata.decode_step
         batch, width = view.batch_size, view.input_width
         if self.suffix is None:
             steps = metadata.beam_params.max_tokens - 1
@@ -368,8 +382,6 @@ class AscendBeamExecution:
             beam_slots=beam_slots,
             prefix_lens_cpu=tuple(view.num_prompt_tokens_by_request),
         )
-        tokens = self.beams.latest_token_ids.reshape(-1).contiguous()
-        positions = self._decode_positions[step]
         logits = runner._forward(
             tokens,
             positions,
@@ -407,27 +419,9 @@ class AscendBeamExecution:
         if logits is None:
             raise RuntimeError("GR sampling requires logits for an accepted stage")
         temperatures = self._temperatures
+        assert temperatures is not None
         if self._active_backend is not None:
-            partition = self.adapter.partition if self.adapter is not None else None
-            rows = view.num_execution_rows if partition is None else partition.rows
-            prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=logits.device)
-            if self.beams is not None:
-                sequences = self.beams.sequences.reshape(view.num_execution_rows, -1)
-                if partition is not None:
-                    sequences = partition.narrow(sequences)
-                prefixes[:, : metadata.stage_index].copy_(sequences)
-            tries = view.expand_per_request(self.trie_ids)
-            if partition is not None:
-                tries = tries[partition.start : partition.start + partition.rows]
-            candidates = self._active_backend.select_for_rows(
-                logits.contiguous(),
-                ConstraintMetadata(
-                    prefixes, temperatures, metadata.stage_index, view.candidate_top_k
-                ),
-                tries,
-            )
-            if partition is not None:
-                candidates = partition.gather_candidates(candidates)
+            candidates = self._table_candidates(self._active_backend, view, logits, temperatures)
         elif self.sid_vocab is not None:
             candidates = select_sid_stage_candidates(
                 logits,
@@ -453,11 +447,31 @@ class AscendBeamExecution:
             return self._terminal(metadata, view, output)
         return attach_stage_receipt(output, metadata)
 
+    def _table_candidates(self, backend, view, logits, temperatures):
+        """Select locally, then restore GR row order before the common Beam decision."""
+        partition = self.adapter.partition if self.adapter is not None else None
+        rows = view.num_execution_rows if partition is None else partition.rows
+        prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=logits.device)
+        if self.beams is not None:
+            sequences = self.beams.sequences.reshape(view.num_execution_rows, -1)
+            if partition is not None:
+                sequences = partition.narrow(sequences)
+            prefixes[:, : view.stage_index].copy_(sequences)
+        tries = view.expand_per_request(self.trie_ids)
+        if partition is not None:
+            tries = tries[partition.start : partition.start + partition.rows]
+        candidates = backend.select_for_rows(
+            logits.contiguous(),
+            ConstraintMetadata(prefixes, temperatures, view.stage_index, view.candidate_top_k),
+            tries,
+        )
+        return candidates if partition is None else partition.gather_candidates(candidates)
+
     def _xllm_result_width(self, metadata, view, candidates) -> int | None:
         if (
-            not self.gr_config.npu_xllm_beam_decision
+            self._beam_slots is None
+            or not self.gr_config.npu_xllm_beam_decision
             or metadata.kind is not GRStageKind.DECODE
-            or self._beam_slots is None
             or engine_mode(self.runner.vllm_config) != "xllm"
             or candidates.token_ids.device.type != "npu"
             or candidates.token_ids.dtype != torch.int32
@@ -505,11 +519,7 @@ class AscendBeamExecution:
         return None
 
     def _advance(self, metadata, view, candidates):
-        result_width = (
-            None
-            if self.adapter is not None
-            else self._xllm_result_width(metadata, view, candidates)
-        )
+        result_width = self._xllm_result_width(metadata, view, candidates)
         if result_width is not None:
             assert self.beams is not None and self._beam_slots is not None
             return advance_beams_xllm(
@@ -532,11 +542,11 @@ class AscendBeamExecution:
             output_width=view.output_width,
             workspace=self.runner.beam_workspace,
         )
-        if self.adapter is not None:
-            if not metadata.is_last_stage:
-                self.adapter.set_parents(beams.latest_token_ids, parents)
+        if metadata.is_last_stage:
             return beams
-        if metadata.kind is GRStageKind.DECODE and not metadata.is_last_stage:
+        if self.adapter is not None:
+            self.adapter.set_parents(beams.latest_token_ids, parents)
+        elif metadata.kind is GRStageKind.DECODE:
             assert self.suffix is not None
             target = self.suffix
             if view.input_width != view.output_width:

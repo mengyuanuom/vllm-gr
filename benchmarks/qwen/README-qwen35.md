@@ -65,8 +65,24 @@ with routed experts. TP+SP fuses AllGather and MatMul during Prefill on
 operations. Decode gathers rows before the projection. Pure TP and single
 device runs skip the input gather.
 
-The adapter accepts one cold request with 10,240 input tokens, a fixed width
-of 128 and three SID selections. The driver uses a synthetic prompt. Read
-`PERF` as P50 and P95 in milliseconds after five warmup calls and 30 measured
-calls. These timings do not measure recommendation quality. The model captures
-its own Prefill and two Decode graphs. Enable debug logging to inspect replay.
+### Beam execution and shape constraints
+
+Both Qwen adapters use the OneRec GR dispatch, constraint backend, Beam
+advance and terminal output. The NPU worker prepares stage inputs and
+projects the selected hidden rows. Only the adapter owns hybrid attention,
+its parent-indexed GDN and GQA history, and model graph capture. This path
+does not use OneRec's paged suffix reorder or xLLM Beam decision kernel.
+Single-device and sharded models share one graph implementation. A change
+to the prompt length, fixed width or attention mode replaces the capture set.
+
+The MoE driver defaults to one cold request, 10,240 input tokens (including
+the SID begin token), fixed Beam128 and three SID selections. Set
+`Q35_INPUT_LEN` (2..10240) and `Q35_BEAM_WIDTH` (1..128) to select another
+fixed shape. Both dimensions must divide evenly across SP ranks. XAttention
+128 requires Beam128 and a prompt length divisible by 128. Use
+`VLLM_GR_QWEN35_XATTENTION=0` for reference Decode with other shapes.
+These options do not enable dynamic Beam schedules.
+
+The driver uses a synthetic prompt. Read `PERF` as P50 and P95 in milliseconds
+after five warmup calls and 30 measured calls. These timings do not measure
+recommendation quality. Enable debug logging to inspect graph replay.

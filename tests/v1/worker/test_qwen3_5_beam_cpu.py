@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Host tests for Qwen3.5 Beam state and shared-prefix attention."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -59,3 +61,59 @@ def test_scoped_attention(override: bool, fail: bool) -> None:
         assert fail and str(exc) == "stop"
     assert layer(3) == expected
     assert ("forward" in vars(layer)) == override
+
+
+@pytest.mark.parametrize("size", [1, 2, 4, 8])  # type: ignore[misc]
+@pytest.mark.parametrize("split", [False, True])  # type: ignore[misc]
+def test_graph_stage_ownership(size: int, split: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.graph import HybridGraph
+    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.graph import ShardedGraph
+
+    if size == 1:
+        graph = HybridGraph(None)
+    else:
+        group = SimpleNamespace(world_size=size, rank_in_group=size - 1)
+        monkeypatch.setattr("vllm.distributed.get_pcp_group", lambda: group)
+        graph = ShardedGraph(None, size, split)
+    graph.expected_layers = (0, 0, 0)
+    monkeypatch.setenv(graph.xattention_flag, "1")
+    factor = size if split else 1
+    for step in range(3):
+        view = SimpleNamespace(
+            kind="decode" if step else "prefill",
+            stage_index=step,
+            num_prompt_tokens_by_request=(10240,),
+            beam_width=128,
+            input_width=128 if step else 1,
+        )
+        with graph.forward(view, step == 2):
+            count = 128 if step else 10240
+            assert graph.rows == count // factor
+            assert graph.start == count - graph.rows
+            assert graph.use_xattention == (step > 0)
+            if factor > 1:
+                if step:
+                    assert graph.partition.rows == 128 // size
+                else:
+                    assert graph.partition is None
+                    monkeypatch.setattr(graph, "gather", lambda row: torch.arange(size).view(-1, 1))
+                    assert graph._selected_hidden(torch.zeros(3, 1)).item() == size - 1
+            graph.prefill_tokens = 10240
+        graph.set_parents(torch.zeros(128, dtype=torch.long))
+    graph.entries[0] = object()
+    view.kind, view.stage_index = "prefill", 0
+    with graph.forward(view, False):
+        assert 0 in graph.entries and graph.parents is None
+    view.num_prompt_tokens_by_request = (1024,)
+    with graph.forward(view, False):
+        assert not graph.entries and graph.total_rows == 1024
+    view.num_prompt_tokens_by_request = (1023,)
+    with pytest.raises(ValueError, match="page-aligned"), graph.forward(view, False):
+        pass
+    view.beam_width = 32
+    view.num_prompt_tokens_by_request = (1024,)
+    with pytest.raises(ValueError, match="Beam128"), graph.forward(view, False):
+        pass
+    monkeypatch.setenv(graph.xattention_flag, "0")
+    with graph.forward(view, False):
+        assert not graph.use_xattention
