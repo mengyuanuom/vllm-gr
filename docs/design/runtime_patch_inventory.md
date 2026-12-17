@@ -313,11 +313,11 @@ Risk: `medium`; process roles: `main`, `engine_core`, `worker`
 
 Scope: `backend`; backend ID: `ascend`
 
-The native TP and TP+SP+EP paths use unmodified model loading. Only the
-opt-in replicated multi-rank Qwen3.5 MoE path temporarily binds the constructors
+With `gr_replicate_experts=True`, the multi-rank Qwen3.5 MoE adapter
+temporarily binds the constructors
 `qwen3_next.FusedMoEFactory`, `qwen3_next.Qwen3NextMLP` (shared branch),
 `qwen3_5.VocabParallelEmbedding` and `qwen3_5.ParallelLMHead` during loading.
-The native TP loader shards attention projections. Experts and vocabulary
+The TP loader shards attention projections. Experts and vocabulary
 layers stay replicated so SP ranks can process different rows independently.
 Ascend 0.34 selects a separate linear policy by the shared expert prefix.
 The adapter uses a local MLP prefix during construction only, keeps the

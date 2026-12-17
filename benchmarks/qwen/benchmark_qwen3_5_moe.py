@@ -24,32 +24,22 @@ def main():
     mode = os.environ.get("Q35_PARALLEL", "tp" if cards == 1 else "tp_sp")
     if cards not in (1, 2, 4, 8) or mode not in ("tp", "tp_sp"):
         raise ValueError("Expected Q35_CARDS=1/2/4/8 and Q35_PARALLEL=tp/tp_sp")
-    backend = os.environ.get("Q35_BACKEND", "native")
-    if backend not in ("native", "replicated") or (cards == 1 and mode != "tp"):
-        raise ValueError("Expected native or replicated backend; SP requires multiple NPUs")
-    parallel = MoEParallelPolicy(cards, mode == "tp_sp", backend == "native" and cards > 1)
-    policy = f"native_{mode}" if parallel.native else mode
-    print(
-        "Q35_CONFIG",
-        "TP",
-        cards,
-        "SP",
-        cards if mode == "tp_sp" else 1,
-        "EP",
-        parallel.ep_size,
-        "policy",
-        policy,
-    )
+    replicate = os.environ.get("Q35_REPLICATE_EXPERTS", "0")
+    if replicate not in ("0", "1"):
+        raise ValueError("Q35_REPLICATE_EXPERTS must be 0 or 1")
+    parallel = MoEParallelPolicy(cards, mode == "tp_sp", replicated_experts=replicate == "1")
     length = int(os.environ.get("Q35_INPUT_LEN", "10240"))
     width = int(os.environ.get("Q35_BEAM_WIDTH", "128"))
     if not 2 <= length <= 10240 or not 1 <= width <= 128:
         raise ValueError("Expected 2..10240 input tokens and a fixed width of 1..128")
     if mode == "tp_sp" and (length % cards or width % cards):
         raise ValueError("SP needs equal nonempty prompt and Beam shards")
-    xa_flag = "GR_QWEN3_5_XATTENTION" if cards == 1 else "VLLM_GR_QWEN35_XATTENTION"
-    if os.environ.get(xa_flag) == "1" and (length % 128 or width != 128):
+    if os.environ.get("GR_QWEN3_5_XATTENTION") == "1" and (length % 128 or width != 128):
         raise ValueError("XAttention 128 requires a page-aligned prompt and Beam128")
-    print("Q35_INPUT", length, "BEAM", width)
+    print(
+        f"TP={cards} SP={cards if parallel.sequence_parallel else 1} EP={parallel.ep_size} "
+        f"replicate_experts={int(parallel.replicated_experts)} tokens={length} beam_width={width}"
+    )
     art = Path(os.environ["Q35_ARTIFACT"]).resolve()
     m = json.loads((art / "qwen-sid-map.json").read_text())
     table = {
@@ -83,13 +73,16 @@ def main():
     with GRLLM(
         additional_config={
             "multistream_overlap_shared_expert": True,
-            "enable_flashcomm1": parallel.native_sp,
+            "enable_flashcomm1": parallel.flashcomm,
         },
         enable_expert_parallel=parallel.ep_size > 1,
         model=os.environ["Q35_MODEL"],
         gr=gr,
         attention_config={"backend": "CUSTOM"},
-        hf_overrides={"gr_qwen35_parallel": policy},
+        hf_overrides={
+            "gr_qwen35_parallel": mode,
+            "gr_replicate_experts": parallel.replicated_experts,
+        },
         tensor_parallel_size=cards,
         dtype="bfloat16",
         language_model_only=True,
@@ -115,17 +108,14 @@ def main():
             ms = (time.perf_counter() - t) * 1000
             beams = [(list(s.tokens[-5:]), float(s.cum_logprob)) for s in out]
             assert len({tuple(x) for x, y in beams if y > -1e10}) == width
-            print("Q34_RESULT", json.dumps({"run": i, "e2e_ms": ms, "beams": beams}))
             if i >= 0:
                 times.append(ms)
+        print("BEAMS", json.dumps(beams))
         print(
             "PERF",
             statistics.median(times),
             statistics.quantiles(times, n=100, method="inclusive")[94],
         )
-        stats = llm.llm_engine.collective_rpc("get_gr_beam_graph_runtime_stats")
-        for rank, report in enumerate(stats):
-            print("Q35_GRAPH", rank, json.dumps(report, sort_keys=True))
 
 
 if __name__ == "__main__":

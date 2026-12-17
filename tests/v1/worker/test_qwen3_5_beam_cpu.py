@@ -80,7 +80,9 @@ def test_graph_stage_ownership(size: int, split: bool, monkeypatch: pytest.Monke
             all_gather=lambda value, dim: torch.arange(size).view(-1, 1),
         )
         monkeypatch.setattr("vllm.distributed.get_tp_group", lambda: group)
-        graph = TPState(None, TensorParallelContext(MoEParallelPolicy(size, split, native=False)))
+        graph = TPState(
+            None, TensorParallelContext(MoEParallelPolicy(size, split, replicated_experts=True))
+        )
     graph.expected_layers = (0, 0, 0)
     monkeypatch.setenv(graph.xattention_flag, "1")
     factor = size if split else 1

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Worker-local Ascend TP group and optional SP projection fusions."""
+"""Worker-local Ascend TP group and SP projection collectives."""
 
 from functools import cached_property
 
@@ -16,14 +16,7 @@ from .partition import BeamPartition
 class TensorParallelContext:
     """Bind one policy to the TP group created by vLLM for this worker."""
 
-    def __init__(
-        self,
-        policy: MoEParallelPolicy,
-        *,
-        fuse_gather=False,
-        fuse_scatter=False,
-        comm_mode="ai_cpu",
-    ):
+    def __init__(self, policy: MoEParallelPolicy):
         from vllm.distributed import get_tp_group
 
         self.group = get_tp_group()
@@ -33,9 +26,6 @@ class TensorParallelContext:
         self.layout = ParallelLayout(
             policy.tp_size, self.group.rank_in_group, policy.sequence_parallel
         )
-        self.fuse_gather = policy.local_input_rows and fuse_gather
-        self.fuse_scatter = policy.local_input_rows and fuse_scatter and policy.tp_size == 4
-        self.comm_mode = comm_mode
 
     def input_rows(self, total, *, prefill):
         if not self.policy.local_input_rows:
@@ -64,7 +54,7 @@ class TensorParallelContext:
 
     def gather_matmul(self, hidden, weight, *, keep_input):
         """Use a single gather for the projection and any unfused side input."""
-        if not self.fuse_gather:
+        if not self.policy.local_input_rows:
             raise RuntimeError("Fused gather requires SP-local input rows")
         import torch_npu
 
@@ -74,23 +64,13 @@ class TensorParallelContext:
             self.comm_name,
             self.layout.size,
             gather_output=keep_input,
-            comm_mode=self.comm_mode,
+            comm_mode="ai_cpu",
         )
 
-    def project_output(self, projection, hidden, *, prefill):
+    def project_output(self, projection, hidden):
         # With full input rows the loaded row-parallel linear owns the sum.
         if not self.policy.local_input_rows:
             return projection(hidden)[0]
-        if prefill and self.fuse_scatter:
-            from vllm_ascend.device.device_op import DeviceOperator
-
-            return DeviceOperator.npu_mm_reduce_scatter_base(
-                hidden.contiguous(),
-                projection.weight.t(),
-                self.comm_name,
-                self.layout.size,
-                comm_mode=self.comm_mode,
-            )
         from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
 
         # The native linear would sum across TP before SP reduces the same rows.

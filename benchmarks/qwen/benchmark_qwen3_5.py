@@ -43,7 +43,7 @@ def main():
         or any(getattr(t, k, None) != v for k, v in fields.items())
         or list(t.layer_types) != (["linear_attention"] * 3 + ["full_attention"]) * 6
     ):
-        raise ValueError("Unsupported model layout for the 0.8B experiment")
+        raise ValueError("Expected a Qwen3.5-0.8B text checkpoint")
     if not torch.npu.is_available():
         raise RuntimeError("NPU unavailable")
     art = Path(os.environ["GR_QWEN3_5_ARTIFACT"]).resolve()
@@ -108,9 +108,9 @@ def main():
             ms = (time.perf_counter() - t) * 1000
             beams = [(list(s.tokens[-5:]), float(s.cum_logprob)) for s in out]
             assert len({tuple(x) for x, y in beams if y > -1e10}) == 128
-            print("QWEN3_5_RESULT", json.dumps({"run": i, "e2e_ms": ms, "beams": beams}))
             if i >= 0:
                 times.append(ms)
+        print("BEAMS", json.dumps(beams))
         print(
             "PERF",
             statistics.median(times),

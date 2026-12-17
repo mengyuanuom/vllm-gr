@@ -51,7 +51,12 @@ def config(monkeypatch: pytest.MonkeyPatch) -> NS:
         num_experts=256,
         num_experts_per_tok=8,
     )
-    hf = NS(model_type="qwen3_5_moe", text_config=text, qwen35_head_tp4=True)
+    hf = NS(
+        model_type="qwen3_5_moe",
+        text_config=text,
+        gr_qwen35_parallel="tp_sp",
+        gr_replicate_experts=True,
+    )
     return NS(
         model_config=NS(hf_config=hf, is_hybrid=True),
         scheduler_config=NS(async_scheduling=True),
@@ -64,7 +69,8 @@ def config(monkeypatch: pytest.MonkeyPatch) -> NS:
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("path", "value"),
     [
-        ("model_config.hf_config.qwen35_head_tp4", False),
+        ("model_config.hf_config.gr_qwen35_parallel", None),
+        ("model_config.hf_config.gr_replicate_experts", "false"),
         ("model_config.hf_config.text_config.num_key_value_heads", 4),
         ("model_config.hf_config.text_config.num_experts", 128),
         ("parallel_config.tensor_parallel_size", 1),
@@ -140,12 +146,12 @@ def test_candidate_gather_keeps_score_bits() -> None:
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "world,pcp,dual,valid",
+    "world,pcp,replicated,valid",
     [(1, 1, False, True), (4, 1, False, False), (1, 4, False, False), (1, 1, True, False)],
 )
-def test_single_moe(config: NS, world: int, pcp: int, dual: bool, valid: bool) -> None:
-    config.model_config.hf_config.gr_qwen35_moe_single = True
-    config.model_config.hf_config.qwen35_head_tp4 = dual
+def test_single_moe(config: NS, world: int, pcp: int, replicated: bool, valid: bool) -> None:
+    config.model_config.hf_config.gr_qwen35_parallel = "tp"
+    config.model_config.hf_config.gr_replicate_experts = replicated
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.world_size = world
     config.parallel_config.prefill_context_parallel_size = pcp
@@ -307,10 +313,13 @@ def test_invalid_partition_rank(rank: int) -> None:
 @pytest.mark.parametrize("mode", ["tp", "tp_sp"])  # type: ignore[misc]
 def test_parallel_modes(config: NS, size: int, mode: str) -> None:
     hf = config.model_config.hf_config
-    del hf.qwen35_head_tp4
     hf.gr_qwen35_parallel = mode
+    hf.gr_replicate_experts = size > 1
     config.parallel_config.tensor_parallel_size = size
     config.parallel_config.world_size = size
+    if size == 1 and mode == "tp_sp":
+        assert resolve_beam_adapter(config) is None
+        return
     validate_gr_execution_runtime(config)
     spec = resolve_beam_adapter(config)
     assert dict(spec.capabilities.parallel_sizes) == {"tensor_parallel_size": size}
@@ -331,7 +340,6 @@ def test_parallel_modes(config: NS, size: int, mode: str) -> None:
 @pytest.mark.parametrize("size,mode", [(3, "tp"), (16, "tp_sp"), (2, "sp"), (4, True)])  # type: ignore[misc]
 def test_invalid_parallel_mode(config: NS, size: int, mode: str | bool) -> None:
     hf = config.model_config.hf_config
-    del hf.qwen35_head_tp4
     hf.gr_qwen35_parallel = mode
     config.parallel_config.tensor_parallel_size = size
     assert resolve_beam_adapter(config) is None
@@ -341,14 +349,12 @@ def test_invalid_parallel_mode(config: NS, size: int, mode: str | bool) -> None:
 
 @pytest.mark.parametrize("size", [2, 4, 8])  # type: ignore[misc]
 @pytest.mark.parametrize("sp", [False, True])  # type: ignore[misc]
-def test_native_parallel_contract(
+def test_decoder_parallel_contract(
     config: NS, size: int, sp: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.projections import NativeProjections
-
     hf = config.model_config.hf_config
-    del hf.qwen35_head_tp4
-    hf.gr_qwen35_parallel = "native_tp_sp" if sp else "native_tp"
+    hf.gr_qwen35_parallel = "tp_sp" if sp else "tp"
+    del hf.gr_replicate_experts
     pc = config.parallel_config
     pc.world_size = pc.tensor_parallel_size = size
     pc.enable_expert_parallel = sp
@@ -360,7 +366,8 @@ def test_native_parallel_contract(
         adapter = spec.create()
     graph = adapter._create_state(config)
     adapter.state = graph
-    assert graph.projections is NativeProjections
+    assert not graph.tp.policy.replicated_experts
+    assert graph.tp.policy.flashcomm is sp
     assert not adapter.returns_output
     for prompt, count in [(True, 10240), (False, 128)]:
         graph.prefill = prompt
@@ -378,8 +385,8 @@ def test_native_parallel_contract(
     assert resolve_beam_adapter(config) is None
 
 
-def test_native_projections_delegate_to_loaded_parallel_linears() -> None:
-    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.projections import NativeProjections
+def test_projections_use_parallel_linears(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe import projections
 
     x = torch.arange(8).reshape(2, 4)
     layer = NS(
@@ -388,19 +395,20 @@ def test_native_projections_delegate_to_loaded_parallel_linears() -> None:
         in_proj_ba=Mock(return_value=(x, None)),
         out_proj=Mock(return_value=(x, None)),
     )
-    # No process group on this object: the model, not GR, owns the collectives.
-    state = NS()
-    assert NativeProjections.gqa(layer, state, x) is x
-    qkvz, ba = NativeProjections.gdn(layer, state, x)
+    group = NS(world_size=4, rank_in_group=0)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: group))
+    state = NS(tp=collectives.TensorParallelContext(MoEParallelPolicy(4, False)), prefill=False)
+    assert projections.gqa(layer, state, x) is x
+    qkvz, ba = projections.gdn(layer, state, x)
     assert qkvz is x and ba is x
     target = torch.empty_like(x)
-    assert NativeProjections.output(layer.out_proj, state, x, target) is target
+    assert projections.output(layer.out_proj, state, x, target) is target
     torch.testing.assert_close(target, x)
     for proj in vars(layer).values():
         proj.assert_called_once_with(x)
 
 
-def test_native_gqa_prefill_tracks_layer_and_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gqa_prefill_tracks_layer_and_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
     from importlib.util import module_from_spec, spec_from_file_location
 
     from vllm_gr.v1.worker.npu.v2.qwen3_5_moe import projections
@@ -420,9 +428,12 @@ def test_native_gqa_prefill_tracks_layer_and_prefix(monkeypatch: pytest.MonkeyPa
     assert spec is not None and spec.loader is not None
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
+    group = NS(world_size=4, rank_in_group=0)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: group))
+    tp = collectives.TensorParallelContext(MoEParallelPolicy(4, True))
     state = NS(
-        layout=ParallelLayout(4, 0, True),
-        projections=projections.NativeProjections,
+        layout=tp.layout,
+        tp=tp,
         total_rows=tokens,
         prefill=True,
         full_pos=torch.arange(tokens),
@@ -451,8 +462,8 @@ def test_native_gqa_prefill_tracks_layer_and_prefix(monkeypatch: pytest.MonkeyPa
     fia.assert_called_once()
 
 
-def test_legacy_and_explicit_mode_are_mutually_exclusive(config: NS) -> None:
-    config.model_config.hf_config.gr_qwen35_parallel = "tp"
+def test_moe_requires_explicit_opt_in(config: NS) -> None:
+    del config.model_config.hf_config.gr_qwen35_parallel
     assert resolve_beam_adapter(config) is None
 
 
@@ -490,7 +501,7 @@ def test_bad_shards() -> None:
 
 
 @pytest.mark.parametrize("size", [2, 4, 8])  # type: ignore[misc]
-def test_native_tp_weights_are_not_sharded_twice(size: int) -> None:
+def test_tp_weights_are_not_sharded_twice(size: int) -> None:
     from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.weights import gdn_weights, gqa_weights
 
     def rows(n: int) -> torch.Tensor:
@@ -558,22 +569,27 @@ def test_launcher_operator_policy(size: int) -> None:
     devices = ",".join(map(str, range(size)))
     result = _launch_plan("--devices", devices)
     assert result.returncode == 0, result.stderr
-    mode = "tp_sp" if size > 1 else "tp"
-    assert f"cards={size} parallel={mode} xa=1 ag=0 backend=native" in result.stdout
-    assert f"ep={int(size > 1)} flashcomm={int(size > 1)}" in result.stdout
-    replica = _launch_plan("--devices", devices, "--backend", "replicated")
-    assert replica.returncode == 0, replica.stderr
-    assert f"ag={int(size > 1)} backend=replicated ep=0 flashcomm=0" in replica.stdout
+    assert (
+        result.stdout.strip()
+        == f"devices={devices} TP={size} SP={size} EP={size} replicate_experts=0"
+    )
     pure_tp = _launch_plan("--devices", devices, "--disable-sp")
     assert pure_tp.returncode == 0, pure_tp.stderr
-    assert "parallel=tp xa=1 ag=0 backend=native ep=0 flashcomm=0" in pure_tp.stdout
+    assert f"TP={size} SP=1 EP=1 replicate_experts=0" in pure_tp.stdout
+    if size > 1:
+        replica = _launch_plan("--devices", devices, "--replicate-experts")
+        assert replica.returncode == 0, replica.stderr
+        assert f"TP={size} SP={size} EP=1 replicate_experts=1" in replica.stdout
+        local_tp = _launch_plan("--devices", devices, "--replicate-experts", "--disable-sp")
+        assert local_tp.returncode == 0, local_tp.stderr
+        assert f"TP={size} SP=1 EP=1 replicate_experts=1" in local_tp.stdout
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
     "args",
     [
         ("--devices", "0,0"),
-        ("--backend", "unknown"),
+        ("--devices", "0", "--replicate-experts"),
         ("--devices", "0,1,2"),
         ("--devices", "0", "--enable-sp"),
         ("--devices", "0,1", "--tp", "4"),
@@ -591,7 +607,7 @@ def test_fuse_only_sp_prefill(size: int, monkeypatch: pytest.MonkeyPatch) -> Non
     expected = gathered @ weight.t()
     fused = Mock(return_value=(expected, gathered))
     monkeypatch.setitem(sys.modules, "torch_npu", NS(npu_all_gather_base_mm=fused))
-    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.projections import ReplicatedProjections
+    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe import projections
 
     group = NS(world_size=size, rank_in_group=0)
     monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: group))
@@ -602,44 +618,42 @@ def test_fuse_only_sp_prefill(size: int, monkeypatch: pytest.MonkeyPatch) -> Non
         "vllm_ascend.models.common.ops.sequence_parallel",
         NS(sp_all_gather=gather, sp_reduce_scatter=scatter),
     )
-    tp = collectives.TensorParallelContext(
-        MoEParallelPolicy(size, True, native=False), fuse_gather=True
-    )
+    tp = collectives.TensorParallelContext(MoEParallelPolicy(size, True, replicated_experts=True))
     monkeypatch.setitem(vars(tp), "comm_name", "group")
     layer = NS(attn=NS(layer_name="test"), qkv_proj=Mock(return_value=(expected, None)))
     state = NS(tp=tp, prefill=True, shards={"test": {"_gqaw": (weight, None)}})
-    assert ReplicatedProjections.gqa(layer, state, hidden) is expected
+    assert projections.gqa(layer, state, hidden) is expected
     assert fused.call_args.args[2:] == ("group", size)
     gather.assert_not_called()
     layer.qkv_proj.assert_not_called()
 
     state.prefill = False
-    assert ReplicatedProjections.gqa(layer, state, hidden) is expected
+    assert projections.gqa(layer, state, hidden) is expected
     layer.qkv_proj.assert_called_once_with(gathered)
     gather.assert_called_once_with(hidden)
     fused.assert_called_once()
     projection = Mock(weight=weight)
-    result = tp.project_output(projection, gathered, prefill=False)
+    result = tp.project_output(projection, gathered)
     projection.assert_not_called()
     scatter.assert_called_once()
     torch.testing.assert_close(scatter.call_args.args[0], expected)
     torch.testing.assert_close(result, expected[:2])
 
 
-@pytest.mark.parametrize("native,sp", [(True, True), (True, False), (False, False)])  # type: ignore[misc]
+@pytest.mark.parametrize("replicated,sp", [(False, True), (False, False), (True, False)])  # type: ignore[misc]
 def test_full_input_has_one_reduction(
-    native: bool, sp: bool, monkeypatch: pytest.MonkeyPatch
+    replicated: bool, sp: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     group = NS(world_size=4, rank_in_group=3)
     monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: group))
-    policy = MoEParallelPolicy(4, sp, native=native)
-    tp = collectives.TensorParallelContext(policy, fuse_gather=True, fuse_scatter=True)
-    assert not tp.fuse_gather and not tp.fuse_scatter
+    policy = MoEParallelPolicy(4, sp, replicated_experts=replicated)
+    tp = collectives.TensorParallelContext(policy)
+    assert not tp.policy.local_input_rows
     assert tp.input_rows(128, prefill=False) == (0, 128, None)
     hidden = torch.ones(128, 3)
     assert tp.gather_input(hidden) is hidden
     projection = Mock(return_value=(hidden, None))
-    assert tp.project_output(projection, hidden, prefill=True) is hidden
+    assert tp.project_output(projection, hidden) is hidden
     projection.assert_called_once_with(hidden)
     group.world_size = 2
     with pytest.raises(ValueError, match="communicator size"):

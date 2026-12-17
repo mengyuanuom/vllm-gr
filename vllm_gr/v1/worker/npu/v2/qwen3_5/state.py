@@ -64,13 +64,7 @@ class HybridState:
         self.use_xattention = not self.prefill and self.xattention
         self.seen.clear()
         self._configure_rows()
-        profile = os.getenv("VLLM_GR_QWEN35_PROFILE_REPLAY")
-        if profile:
-            marker = f"QwenBeam/{profile}/step{self.step}/rank{self.rank}"
-            with torch.profiler.record_function(marker):
-                yield
-        else:
-            yield
+        yield
         actual = (len(self.seen), len(self.gdn), len(self.prefix_kv))
         if actual != self.expected_layers:
             raise RuntimeError(

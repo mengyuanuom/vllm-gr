@@ -24,30 +24,23 @@ class Qwen35MoESpec:
             supports_stage_projection=False,
         )
 
-    def matches(self, config: Any) -> bool:
+    @classmethod
+    def resolve(cls, config: Any) -> "Qwen35MoESpec | None":
         model = getattr(config, "model_config", None)
         hf = getattr(model, "hf_config", None)
         mode = getattr(hf, "gr_qwen35_parallel", None)
-        single = getattr(hf, "gr_qwen35_moe_single", False)
-        four = getattr(hf, "qwen35_head_tp4", False)
-        if mode is not None:
-            expected_mode = "tp_sp" if self.parallel.sequence_parallel else "tp"
-            if self.parallel.native:
-                expected_mode = f"native_{expected_mode}"
-            if single or four or mode != expected_mode:
-                return False
-        elif self.parallel.native:
-            return False
-        elif single is True and not four:
-            if self.parallel.tp_size != 1 or self.parallel.sequence_parallel:
-                return False
-        elif four is True and not single:
-            if self.parallel.tp_size != 4 or not self.parallel.sequence_parallel:
-                return False
-        else:
-            return False
+        if mode not in ("tp", "tp_sp"):
+            return None
         text = getattr(hf, "text_config", None)
         pc = getattr(config, "parallel_config", None)
+        try:
+            parallel = MoEParallelPolicy(
+                getattr(pc, "tensor_parallel_size", 0),
+                mode == "tp_sp",
+                replicated_experts=getattr(hf, "gr_replicate_experts", False),
+            )
+        except ValueError:
+            return None
         device = getattr(config, "device_config", None)
         cache = getattr(config, "cache_config", None)
         expected = {
@@ -65,14 +58,16 @@ class Qwen35MoESpec:
             "num_experts": 256,
             "num_experts_per_tok": 8,
         }
-        return (
+        if (
             getattr(hf, "model_type", None) == "qwen3_5_moe"
             and all(getattr(text, key, None) == value for key, value in expected.items())
             and not getattr(model, "is_encoder_decoder", False)
-            and self.parallel.matches(pc)
+            and parallel.matches(pc)
             and getattr(device, "device_type", None) == "npu"
             and getattr(cache, "enable_prefix_caching", None) is False
-        )
+        ):
+            return cls(parallel)
+        return None
 
     def model_load_context(self):
         if not self.parallel.replicated_experts:

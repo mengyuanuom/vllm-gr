@@ -4,6 +4,7 @@ import torch
 import torch_npu
 
 from ..qwen3_5.beam_state import reference_decode
+from . import projections
 
 
 def forward(self, st, positions, hidden_states, output=None):
@@ -13,7 +14,7 @@ def forward(self, st, positions, hidden_states, output=None):
     n = st.total_rows
     name = self.attn.layer_name
     st.seen.add(name)
-    qkv = st.projections.gqa(self, st, hidden_states)
+    qkv = projections.gqa(self, st, hidden_states)
     pos = st.full_pos if st.full_pos.ndim == 2 else st.full_pos[None].expand(3, -1)
     cs = self.rotary_emb.cos_sin_cache[pos].to(qkv)
     q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
@@ -80,4 +81,4 @@ def forward(self, st, positions, hidden_states, output=None):
         else:
             o = reference_decode(q, pk, pv, k, v, self.attn.impl.scale)
     gated = o.reshape(n, heads * 256) * gate.sigmoid().reshape(n, heads * 256)
-    return st.projections.output(self.o_proj, st, gated, output)
+    return projections.output(self.o_proj, st, gated, output)

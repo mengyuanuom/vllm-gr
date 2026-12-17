@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-import os
-
 import torch
 from vllm_ascend.attention.gdn import (
     PAD_SLOT_ID,
@@ -11,12 +9,10 @@ from vllm_ascend.attention.gdn import (
     l2norm_fwd,
     recurrent_gated_delta_rule,
 )
+from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
-from .gate8 import flat_gate, gate8
-from .local_chunk import chunk_gated_delta_rule
+from . import projections
 from .weights import gdn_weights
-
-FAST_GATE = os.getenv("Q35_GATE8", "0")
 
 
 def forward(self, st, hidden_states, output=None):
@@ -26,7 +22,7 @@ def forward(self, st, hidden_states, output=None):
     if "_tp_weights" not in cache:
         cache["_tp_weights"] = gdn_weights(self, st.layout)
     _, _, wc, al, dt, _ = cache["_tp_weights"]
-    qkvz, gates = st.projections.gdn(self, st, hidden_states)
+    qkvz, gates = projections.gdn(self, st, hidden_states)
     n = qkvz.shape[0]
     if n != st.total_rows:
         raise RuntimeError("GDN input does not contain all token rows")
@@ -35,17 +31,8 @@ def forward(self, st, hidden_states, output=None):
     v_width = value_heads * 128
     conv_width = 2 * k_width + v_width
     qkv, z = qkvz.split([conv_width, v_width], -1)
-    if value_heads == 8 and FAST_GATE == "flat" and n in (10240, 128):
-        if "_flat_constants" not in cache:
-            cache["_flat_constants"] = (al.repeat(256), dt.repeat(256))
-        b, a = gates.chunk(2, -1)
-        la, da = cache["_flat_constants"]
-        g, beta = flat_gate(la, a.contiguous(), b.contiguous(), da)
-    elif value_heads == 8 and FAST_GATE == "1" and n in (10240, 128):
-        g, beta = gate8(al, gates, dt)
-    else:
-        b, a = gates.chunk(2, -1)
-        g, beta = DeviceOperator.fused_gdn_gating(al, a.contiguous(), b.contiguous(), dt)
+    b, a = gates.chunk(2, -1)
+    g, beta = DeviceOperator.fused_gdn_gating(al, a.contiguous(), b.contiguous(), dt)
     qkv = qkv.contiguous()
     if st.prefill:
         conv = hidden_states.new_zeros((1, 3, conv_width))
@@ -91,6 +78,9 @@ def forward(self, st, hidden_states, output=None):
             initial_state=state,
             cu_seqlens=st.query_start,
             prebuilt_meta=st.prefill_chunk,
+            output_final_state=True,
+            head_first=False,
+            use_qk_l2norm_in_kernel=True,
         )
         state = h.transpose(-1, -2).contiguous().to(state.dtype)
     else:
@@ -108,4 +98,4 @@ def forward(self, st, hidden_states, output=None):
     if not st.is_last:
         st.gdn[name] = (conv, state)
     norm = self.norm(o.reshape(-1, 128), z.reshape(-1, 128)).reshape(n, v_width)
-    return st.projections.output(self.out_proj, st, norm, output)
+    return projections.output(self.out_proj, st, norm, output)

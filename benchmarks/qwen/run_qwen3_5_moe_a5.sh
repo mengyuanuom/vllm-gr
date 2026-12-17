@@ -8,7 +8,7 @@ die() { echo "$*" >&2; exit 2; }
 plan=0
 while (( $# )); do
     case "$1" in
-        --backend) Q35_BACKEND=${2:?Missing parallel backend}; shift 2 ;;
+        --replicate-experts) Q35_REPLICATE_EXPERTS=1; shift ;;
         --tp) Q35_CARDS=${2:?Missing TP degree}; shift 2 ;;
         --devices) Q35_DEVICES=${2:?Missing device list}; shift 2 ;;
         --enable-sp) Q35_PARALLEL=tp_sp; shift ;;
@@ -48,31 +48,24 @@ if [[ $Q35_CARDS == 1 ]]; then
     unset RANK_TABLE_FILE
 fi
 
-export Q35_BACKEND=${Q35_BACKEND:-native}
-case "$Q35_BACKEND" in
-    native|replicated) ;;
-    *) die "Q35_BACKEND must be native or replicated" ;;
-esac
-flashcomm=0
-if [[ $Q35_BACKEND == native && $Q35_PARALLEL == tp_sp ]]; then flashcomm=1; fi
-export VLLM_ASCEND_ENABLE_FLASHCOMM1=$flashcomm
-
-# Select operators by execution mode. Single-device and sharded adapters
-# currently consume different XAttention flags.
-xa=${VLLM_GR_QWEN35_XATTENTION:-1}
-if [[ $Q35_CARDS == 1 ]]; then xa=${Q35_SINGLE_XA:-$xa}; fi
-export VLLM_GR_QWEN35_XATTENTION=$xa GR_QWEN3_5_XATTENTION=$xa GR_QWEN3_5_EAGER=0
-export Q35_FAST_H=${Q35_FAST_H:-0} Q35_GATE8=${Q35_GATE8:-0}
-export Q35_RS=${Q35_RS:-0} Q35_PACK_DECODE=${Q35_PACK_DECODE:-1}
-export Q35_AG=${Q35_AG:-1}
-if [[ $Q35_BACKEND == native ]]; then
-    export Q35_AG=0 Q35_RS=0 Q35_PACK_DECODE=0
-elif [[ $Q35_PARALLEL == tp ]]; then
-    Q35_AG=0
+export Q35_REPLICATE_EXPERTS=${Q35_REPLICATE_EXPERTS:-0}
+[[ $Q35_REPLICATE_EXPERTS =~ ^[01]$ ]] || die "Q35_REPLICATE_EXPERTS must be 0 or 1"
+if [[ $Q35_CARDS == 1 && $Q35_REPLICATE_EXPERTS == 1 ]]; then
+    die "Expert replication needs at least two NPUs"
 fi
-[[ $xa =~ ^[01]$ && $Q35_AG =~ ^[01]$ ]] || die "Expected 0 or 1 for XAttention and Q35_AG"
-echo "Q35_PLAN devices=$ASCEND_RT_VISIBLE_DEVICES cards=$Q35_CARDS parallel=$Q35_PARALLEL xa=$xa ag=$Q35_AG backend=$Q35_BACKEND ep=$flashcomm flashcomm=$flashcomm"
-if (( plan )); then exit 0; fi
+sp=1
+ep=1
+if [[ $Q35_PARALLEL == tp_sp ]]; then
+    sp=$Q35_CARDS
+    if [[ $Q35_REPLICATE_EXPERTS == 0 ]]; then ep=$Q35_CARDS; fi
+fi
+export VLLM_ASCEND_ENABLE_FLASHCOMM1=$((ep > 1))
+export GR_QWEN3_5_XATTENTION=${GR_QWEN3_5_XATTENTION:-1}
+[[ $GR_QWEN3_5_XATTENTION =~ ^[01]$ ]] || die "GR_QWEN3_5_XATTENTION must be 0 or 1"
+if (( plan )); then
+    echo "devices=$ASCEND_RT_VISIBLE_DEVICES TP=$Q35_CARDS SP=$sp EP=$ep replicate_experts=$Q35_REPLICATE_EXPERTS"
+    exit 0
+fi
 
 : "${Q35_MODEL:?Set Q35_MODEL to the 35B checkpoint}"
 : "${Q35_ARTIFACT:?Set Q35_ARTIFACT to the video table directory}"
@@ -90,12 +83,8 @@ export PATH="$runtime/bin:$PATH" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 export LD_LIBRARY_PATH="$assets/native:$runtime/lib:${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="$r:${PYTHONPATH:-}"
 vendors=()
-if [[ $xa == 1 ]]; then
+if [[ $GR_QWEN3_5_XATTENTION == 1 ]]; then
     vendors+=("$assets/xa128/opp-xa256/vendors/custom_xllm_math")
-fi
-if [[ $Q35_CARDS != 1 && $Q35_FAST_H == 1 ]]; then
-    fla=$(python -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("fla_npu").origin).parent / "opp/vendors/fla_npu_transformer")')
-    vendors+=("$fla")
 fi
 vendors+=("$ops/opp-v034-a5/vendors/custom_transformer")
 for vendor in "${vendors[@]}"; do

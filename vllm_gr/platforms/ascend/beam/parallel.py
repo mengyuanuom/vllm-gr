@@ -12,26 +12,30 @@ class MoEParallelPolicy:
 
     tp_size: int
     sequence_parallel: bool
-    native: bool
+    replicated_experts: bool = False
 
-    @property
-    def replicated_experts(self) -> bool:
-        return self.tp_size > 1 and not self.native
+    def __post_init__(self) -> None:
+        if type(self.tp_size) is not int or self.tp_size not in (1, 2, 4, 8):
+            raise ValueError("TP must use 1, 2, 4 or 8 NPUs")
+        if type(self.sequence_parallel) is not bool or type(self.replicated_experts) is not bool:
+            raise ValueError("SP and expert replication require boolean flags")
+        if self.tp_size == 1 and (self.sequence_parallel or self.replicated_experts):
+            raise ValueError("SP and expert replication require multiple NPUs")
 
     @property
     def local_input_rows(self) -> bool:
-        # Native FlashComm splits inside the decoder. Splitting at both
+        # FlashComm1 splits inside the decoder. Splitting at both
         # boundaries would drop rows and change the parent beam numbering.
         return self.replicated_experts and self.sequence_parallel
 
     @property
-    def native_sp(self) -> bool:
-        return self.tp_size > 1 and self.native and self.sequence_parallel
+    def flashcomm(self) -> bool:
+        return self.sequence_parallel and not self.replicated_experts
 
     @property
     def ep_size(self) -> int:
-        # Ascend 0.34 requires EP for native MoE sequence parallelism.
-        return self.tp_size if self.native_sp else 1
+        # Ascend 0.34 requires EP for FlashComm1 on MoE models.
+        return self.tp_size if self.flashcomm else 1
 
     def matches(self, pc: Any) -> bool:
         return (
