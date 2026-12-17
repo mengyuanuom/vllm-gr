@@ -13,18 +13,33 @@ the launcher for your model and a device list assigned to your job.
 | Qwen3.5-0.8B | 1 | [Dense](benchmark_qwen3_5.py) | Reference |
 | Qwen3.5-35B-A3B | 1, 2, 4 or 8 | [MoE](benchmark_qwen3_5_moe.py) | XAttention 128 |
 
+## Execution mode
+
+Both launchers default to graphs for Prefill and both Decode steps. Use
+`--graph` to request this explicitly or `--eager` to disable both GR graph
+flags and set `enforce_eager=True`. The flags are mutually exclusive and
+override the legacy `GR_QWEN3_5_EAGER` setting (0 for graph, 1 for eager).
+Use `--plan` to check the resolved mode without initializing an NPU.
+Execution mode does not select XAttention or change the parallel layout.
+
+```bash
+bash benchmarks/qwen/run_qwen3_5_a5.sh --graph --plan
+bash benchmarks/qwen/run_qwen3_5_a5.sh --eager --plan
+bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 4,5,6,7 --replicate-experts --graph --plan
+bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 4,5,6,7 --replicate-experts --eager --plan
+```
+
 ## Dense 0.8B
 
-The dense driver sets `gr_qwen3_5_dense=True` and uses one NPU. Its
-[launcher](run_qwen3_5_a5.sh) defaults to eager execution. Set
-`GR_QWEN3_5_EAGER=0` for Prefill and Decode graphs.
+The dense [launcher](run_qwen3_5_a5.sh) runs the driver with
+`gr_qwen3_5_dense=True` on one NPU.
 
 ```bash
 export GR_QWEN3_5_MODEL=/path/to/Qwen3.5-0.8B
 export GR_QWEN3_5_ARTIFACT=/path/to/matching-video-table
 export GR_QWEN3_5_OPP=/path/to/opp-v034-a5/vendors/custom_transformer
-export GR_QWEN3_5_DEVICE=4 GR_QWEN3_5_EAGER=0
-GR_QWEN3_5_XATTENTION=0 bash benchmarks/qwen/run_qwen3_5_a5.sh
+export GR_QWEN3_5_DEVICE=4
+GR_QWEN3_5_XATTENTION=0 bash benchmarks/qwen/run_qwen3_5_a5.sh --graph
 ```
 
 The launcher sets up FLA and custom transformer operators. To enable
@@ -73,9 +88,8 @@ at one. Replication requires enough memory for all experts on each rank.
 
 ```bash
 unset Q35_CARDS Q35_DEVICES Q35_PARALLEL Q35_REPLICATE_EXPERTS
-run=benchmarks/qwen/run_qwen3_5_moe_a5.sh
-bash "$run" --devices 4,5,6,7 --plan
-bash "$run" --devices 4,5,6,7 --replicate-experts --plan
+bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 4,5,6,7 --plan
+bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 4,5,6,7 --replicate-experts --plan
 ```
 
 Remove `--plan` to run a configuration. Check both `EP` and
@@ -179,8 +193,10 @@ The driver uses a synthetic prompt. Read `PERF` as P50 and P95 in milliseconds
 after five warmup calls and 30 measured calls. These timings do not measure
 recommendation quality.
 
-Check `RUNTIME` for the imported code and `GR_STAGE_GRAPH` replay events
-for steps 0, 1 and 2 on each rank. The default EP configuration can log
+Check `RUNTIME` for the imported code and `EXECUTION` for the requested
+mode. In graph mode, verify `GR_STAGE_GRAPH` replay events for steps
+0, 1 and 2 on each rank. In eager mode, expect no stage graph replay.
+The default EP configuration can log
 128 input rows during Decode even with SP enabled. The replicated SP
 configuration logs 32 local rows on four ranks.
 

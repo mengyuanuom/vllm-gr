@@ -49,9 +49,11 @@ def main():
         "max_top_k": 128,
         "digests": {"artifact": m["artifact_digest"], "tokenizer": m["tokenizer_digest"]},
     }
+    eager = os.environ.get("GR_QWEN3_5_EAGER") == "1"
+    print("EXECUTION", "eager" if eager else "graph")
     gr = {
-        "beam_graph_enabled": True,
-        "prefill_graph_enabled": True,
+        "beam_graph_enabled": not eager,
+        "prefill_graph_enabled": not eager,
         "worker_decision": True,
         "beam_width": [width] * 3,
         "candidate_width": [width] * 3,
@@ -86,7 +88,7 @@ def main():
         tensor_parallel_size=cards,
         dtype="bfloat16",
         language_model_only=True,
-        enforce_eager=False,
+        enforce_eager=eager,
         async_scheduling=True,
         compilation_config={"mode": 0, "cudagraph_mode": "NONE"},
         enable_chunked_prefill=False,

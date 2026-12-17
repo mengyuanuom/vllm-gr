@@ -4,8 +4,9 @@
 set -eo pipefail
 cd "$(dirname "$0")/../.."
 r=$PWD
+source benchmarks/qwen/qwen3_5_execution.sh
 die() { echo "$*" >&2; exit 2; }
-plan=0
+execution_args=()
 while (( $# )); do
     case "$1" in
         --replicate-experts) Q35_REPLICATE_EXPERTS=1; shift ;;
@@ -13,7 +14,7 @@ while (( $# )); do
         --devices) Q35_DEVICES=${2:?Missing device list}; shift 2 ;;
         --enable-sp) Q35_PARALLEL=tp_sp; shift ;;
         --disable-sp) Q35_PARALLEL=tp; shift ;;
-        --plan) plan=1; shift ;;
+        --plan|--graph|--eager) execution_args+=("$1"); shift ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -62,10 +63,9 @@ fi
 export VLLM_ASCEND_ENABLE_FLASHCOMM1=$((ep > 1))
 export GR_QWEN3_5_XATTENTION=${GR_QWEN3_5_XATTENTION:-1}
 [[ $GR_QWEN3_5_XATTENTION =~ ^[01]$ ]] || die "GR_QWEN3_5_XATTENTION must be 0 or 1"
-if (( plan )); then
-    echo "devices=$ASCEND_RT_VISIBLE_DEVICES TP=$Q35_CARDS SP=$sp EP=$ep replicate_experts=$Q35_REPLICATE_EXPERTS"
-    exit 0
-fi
+qwen35_configure_execution \
+    "devices=$ASCEND_RT_VISIBLE_DEVICES TP=$Q35_CARDS SP=$sp EP=$ep replicate_experts=$Q35_REPLICATE_EXPERTS" \
+    "${execution_args[@]}"
 
 : "${Q35_MODEL:?Set Q35_MODEL to the 35B checkpoint}"
 : "${Q35_ARTIFACT:?Set Q35_ARTIFACT to the video table directory}"

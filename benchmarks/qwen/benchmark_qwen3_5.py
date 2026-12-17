@@ -56,6 +56,7 @@ def main():
         "digests": {"artifact": m["artifact_digest"], "tokenizer": m["tokenizer_digest"]},
     }
     eager = os.environ.get("GR_QWEN3_5_EAGER") == "1"
+    print("EXECUTION", "eager" if eager else "graph")
     gr = {
         "beam_graph_enabled": not eager,
         "prefill_graph_enabled": not eager,
@@ -86,7 +87,7 @@ def main():
         prefill_context_parallel_size=1,
         dtype="bfloat16",
         language_model_only=True,
-        enforce_eager=False,
+        enforce_eager=eager,
         async_scheduling=True,
         compilation_config={"mode": 0, "cudagraph_mode": "NONE"},
         enable_chunked_prefill=False,

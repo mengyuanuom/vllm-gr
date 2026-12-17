@@ -575,17 +575,48 @@ def test_shared_xattention_pages() -> None:
         xattention_decode_metadata(10239, 128, 1, device)
 
 
-def _launch_plan(*args: str) -> subprocess.CompletedProcess[str]:
+def _launch_plan(
+    *args: str, dense: bool = False, eager: str | None = None
+) -> subprocess.CompletedProcess[str]:
     root = Path(__file__).resolve().parents[3]
-    script = root / "benchmarks/qwen/run_qwen3_5_moe_a5.sh"
+    launcher = "run_qwen3_5_a5.sh" if dense else "run_qwen3_5_moe_a5.sh"
+    script = root / "benchmarks/qwen" / launcher
+    env = {"PATH": os.environ["PATH"]}
+    if eager is not None:
+        env["GR_QWEN3_5_EAGER"] = eager
     return subprocess.run(
         ["bash", str(script), "--plan", *args],
-        env={"PATH": os.environ["PATH"]},
+        env=env,
         capture_output=True,
         text=True,
         timeout=10,
         check=False,
     )
+
+
+@pytest.mark.parametrize("dense", [True, False])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "args,eager,expected",
+    [
+        ((), None, "graph"),
+        (("--graph",), "1", "graph"),
+        (("--eager",), "0", "eager"),
+        ((), "1", "eager"),
+        (("--graph", "--eager"), None, None),
+        (("--eager", "--graph"), None, None),
+        ((), "invalid", None),
+        (("--invalid",), None, None),
+    ],
+)
+def test_launcher_execution_mode(
+    dense: bool, args: tuple[str, ...], eager: str | None, expected: str | None
+) -> None:
+    result = _launch_plan(*args, dense=dense, eager=eager)
+    if expected is None:
+        assert result.returncode == 2 and result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert f"execution={expected}" in result.stdout.split()
 
 
 @pytest.mark.parametrize("size", [1, 2, 4, 8])  # type: ignore[misc]
@@ -595,7 +626,7 @@ def test_launcher_operator_policy(size: int) -> None:
     assert result.returncode == 0, result.stderr
     assert (
         result.stdout.strip()
-        == f"devices={devices} TP={size} SP={size} EP={size} replicate_experts=0"
+        == f"devices={devices} TP={size} SP={size} EP={size} replicate_experts=0 execution=graph"
     )
     pure_tp = _launch_plan("--devices", devices, "--disable-sp")
     assert pure_tp.returncode == 0, pure_tp.stderr
