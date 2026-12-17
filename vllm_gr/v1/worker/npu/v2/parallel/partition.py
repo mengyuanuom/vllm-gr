@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-import torch.distributed as dist
 
 if TYPE_CHECKING:
     from vllm.distributed.parallel_state import GroupCoordinator
@@ -47,9 +46,7 @@ class BeamPartition:
     def gather(self, tensor: torch.Tensor) -> torch.Tensor:
         if tensor.shape[0] != self.rows:
             raise ValueError(f"Expected {self.rows} local Beam rows, got {tensor.shape[0]}")
-        full = tensor.new_empty((self.width, *tensor.shape[1:]))
-        dist.all_gather_into_tensor(full, tensor.contiguous(), group=self.group.device_group)
-        return full
+        return self.group.all_gather(tensor.contiguous(), dim=0)
 
     def gather_candidates(self, candidates: ConstraintOutput) -> ConstraintOutput:
         # Send scores without an arithmetic conversion into the integer payload.

@@ -7,18 +7,17 @@ from dataclasses import dataclass
 from typing import Any
 
 from .base import AscendBeamCapabilities, BeamModelAdapter
+from .parallel import MoEParallelPolicy
 
 
 @dataclass(frozen=True)
 class Qwen35MoESpec:
-    group_size: int
-    sequence_parallel: bool
-    native: bool = False
+    parallel: MoEParallelPolicy
 
     @property
     def capabilities(self) -> AscendBeamCapabilities:
         return AscendBeamCapabilities(
-            parallel_sizes=(("tensor_parallel_size", self.group_size),),
+            parallel_sizes=(("tensor_parallel_size", self.parallel.tp_size),),
             supports_hybrid_text=True,
             supports_hybrid_cache=True,
             requires_beam_kv_allocation=False,
@@ -32,18 +31,18 @@ class Qwen35MoESpec:
         single = getattr(hf, "gr_qwen35_moe_single", False)
         four = getattr(hf, "qwen35_head_tp4", False)
         if mode is not None:
-            expected_mode = "tp_sp" if self.sequence_parallel else "tp"
-            if self.native:
+            expected_mode = "tp_sp" if self.parallel.sequence_parallel else "tp"
+            if self.parallel.native:
                 expected_mode = f"native_{expected_mode}"
             if single or four or mode != expected_mode:
                 return False
-        elif self.native:
+        elif self.parallel.native:
             return False
         elif single is True and not four:
-            if self.group_size != 1 or self.sequence_parallel:
+            if self.parallel.tp_size != 1 or self.parallel.sequence_parallel:
                 return False
         elif four is True and not single:
-            if self.group_size != 4 or not self.sequence_parallel:
+            if self.parallel.tp_size != 4 or not self.parallel.sequence_parallel:
                 return False
         else:
             return False
@@ -70,28 +69,24 @@ class Qwen35MoESpec:
             getattr(hf, "model_type", None) == "qwen3_5_moe"
             and all(getattr(text, key, None) == value for key, value in expected.items())
             and not getattr(model, "is_encoder_decoder", False)
-            and getattr(pc, "prefill_context_parallel_size", 1) == 1
-            and getattr(pc, "tensor_parallel_size", None) == self.group_size
-            and getattr(pc, "world_size", self.group_size) == self.group_size
-            and getattr(pc, "enable_expert_parallel", False)
-            == (self.native and self.sequence_parallel)
+            and self.parallel.matches(pc)
             and getattr(device, "device_type", None) == "npu"
             and getattr(cache, "enable_prefix_caching", None) is False
         )
 
     def model_load_context(self):
-        if self.native or self.group_size == 1:
+        if not self.parallel.replicated_experts:
             return nullcontext()
         from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.experts import replicated_layers
 
         return replicated_layers()
 
     def create(self) -> BeamModelAdapter:
-        if self.group_size == 1:
+        if self.parallel.tp_size == 1:
             from vllm_gr.v1.worker.npu.v2.qwen3_5.adapter import Qwen35Adapter
             from vllm_gr.v1.worker.npu.v2.qwen3_5.layout import MOE_35B
 
             return Qwen35Adapter(layout=MOE_35B)
         from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.adapter import Qwen35MoEAdapter
 
-        return Qwen35MoEAdapter(self.group_size, self.sequence_parallel, native=self.native)
+        return Qwen35MoEAdapter(self.parallel)

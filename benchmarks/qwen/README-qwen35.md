@@ -43,8 +43,8 @@ four devices. Use explicit device IDs on shared hosts.
 | --- | --- | --- | --- |
 | `--backend native` (default) | Ascend TP + FlashComm1 SP + EP | Sharded by expert | All beams on each rank, sharded vocabulary |
 | `--backend native --disable-sp` | Native TP only | TP-sharded matrices | All beams on each rank, sharded vocabulary |
-| `--backend replicated` | GR TP + SP | All experts local | Local beam rows, full vocabulary |
-| `--backend replicated --disable-sp` | GR TP only | All experts local | All beams, full vocabulary |
+| `--backend replicated` | Native TP weights, GR row split and Ascend SP collectives | All experts local | Local beam rows, full vocabulary |
+| `--backend replicated --disable-sp` | Native TP projections | All experts local | All beams, full vocabulary |
 
 `--enable-sp` and `--disable-sp` override `Q35_PARALLEL=tp_sp` or `tp`.
 `--backend` overrides `Q35_BACKEND`. The single-device path stays TP1 without
@@ -73,10 +73,21 @@ and set `hf_overrides["gr_qwen35_parallel"]` to `native_tp_sp` with
 or `native_tp` with both disabled. The previous `tp` and `tp_sp` overrides
 continue to select the replicated implementation on multiple devices.
 
-With replicated SP, local row 0 represents beam rows 0, 32, 64 and 96 on
-the four ranks. Each rank projects its own 32 rows against the full
-vocabulary and applies the constraint locally. GR gathers candidates in
-beam order before advancing the global search.
+Ascend 0.34.0rc1 requires EP for FlashComm1 on MoE models. When all experts
+are local, keep FlashComm1 off. With replicated SP, GR splits rows once
+at the model input. On four ranks, the first local Decode rows correspond
+to global beams 0, 32, 64 and 96. Each rank projects its own 32 rows
+against the full vocabulary and applies the constraint locally. GR packs
+candidate IDs, score bits and masks, then gathers them in beam order on
+the vLLM TP group before advancing the global search.
+
+The launcher and model spec use `MoEParallelPolicy` to decide who splits
+rows and whether to enable EP. On the worker, `TensorParallelContext`
+binds the policy to `get_tp_group()`. Replicated SP uses Ascend's
+`sp_all_gather` before unfused projections and `sp_reduce_scatter` after
+the local output matrix multiply. In TP-only mode the loaded row-parallel
+linear performs the reduction. Do not add another sum after that linear.
+The optional fused Prefill operations use the same TP group.
 
 | TP | GQA Q/KV heads per rank | GDN K/V heads | SP Prefill/Decode rows |
 | --- | --- | --- | --- |

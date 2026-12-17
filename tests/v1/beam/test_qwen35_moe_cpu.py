@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from vllm_gr.config.execution import validate_gr_execution_runtime
+from vllm_gr.platforms.ascend.beam.parallel import MoEParallelPolicy
 from vllm_gr.platforms.ascend.beam.registry import resolve_beam_adapter
 from vllm_gr.v1.beam.capabilities import BeamCapabilities
 from vllm_gr.v1.worker.npu.v2.parallel import collectives
@@ -103,7 +104,7 @@ def test_partition_and_owner(config: NS, rank: int, monkeypatch: pytest.MonkeyPa
     graph.prefill = False
     graph.total_rows = 128
     graph._configure_rows()
-    assert graph.group is adapter.partition.group is tp
+    assert graph.tp.group is adapter.partition.group is tp
     assert graph.rows == 32 and graph.start == rank * 32
     assert adapter.returns_output == (rank == 0)
     torch.testing.assert_close(
@@ -124,13 +125,16 @@ def test_binding_is_scoped() -> None:
     assert a(1) == 1 and "forward" not in vars(a)
 
 
-def test_candidate_gather_keeps_score_bits(monkeypatch: pytest.MonkeyPatch) -> None:
-    part = BeamPartition(128, NS(world_size=4, rank_in_group=0))
-    monkeypatch.setattr(BeamPartition, "gather", lambda self, x: torch.cat([x] * 4))
+def test_candidate_gather_keeps_score_bits() -> None:
+    gather = Mock(side_effect=lambda x, dim: torch.cat([x] * 4, dim=dim))
+    part = BeamPartition(128, NS(world_size=4, rank_in_group=0, all_gather=gather))
     ids = torch.arange(64).reshape(32, 2)
     scores = -ids.float() / 7
     c = NS(token_ids=ids, logprobs=scores, valid_mask=ids % 3 == 0)
     result = part.gather_candidates(c)
+    gather.assert_called_once()
+    assert gather.call_args.kwargs == {"dim": 0}
+    assert gather.call_args.args[0].dtype == torch.int32
     for k, v in vars(c).items():
         assert torch.equal(getattr(result, k), v.repeat(4, 1))
 
@@ -313,8 +317,8 @@ def test_parallel_modes(config: NS, size: int, mode: str) -> None:
     adapter = spec.create()
     assert adapter.partition is None
     if size > 1:
-        assert adapter.size == size
-        assert adapter.sequence_parallel == (mode == "tp_sp")
+        assert adapter.parallel.tp_size == size
+        assert adapter.parallel.sequence_parallel == (mode == "tp_sp")
     for rank in range(size):
         layout = ParallelLayout(size, rank, mode == "tp_sp")
         for n in (10240, 128):
@@ -587,27 +591,56 @@ def test_fuse_only_sp_prefill(size: int, monkeypatch: pytest.MonkeyPatch) -> Non
     expected = gathered @ weight.t()
     fused = Mock(return_value=(expected, gathered))
     monkeypatch.setitem(sys.modules, "torch_npu", NS(npu_all_gather_base_mm=fused))
-    monkeypatch.setattr(collectives, "AG", "1")
-    state = NS(
-        layout=NS(split_rows=True),
-        size=size,
-        prefill=True,
-        _q35_hcom="group",
-        gather=Mock(return_value=gathered),
+    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.projections import ReplicatedProjections
+
+    group = NS(world_size=size, rank_in_group=0)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: group))
+    gather = Mock(return_value=gathered)
+    scatter = Mock(return_value=expected[:2])
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.models.common.ops.sequence_parallel",
+        NS(sp_all_gather=gather, sp_reduce_scatter=scatter),
     )
-    result, rows = collectives.project(state, hidden, weight, True)
-    assert result is expected and rows is gathered
+    tp = collectives.TensorParallelContext(
+        MoEParallelPolicy(size, True, native=False), fuse_gather=True
+    )
+    monkeypatch.setitem(vars(tp), "comm_name", "group")
+    layer = NS(attn=NS(layer_name="test"), qkv_proj=Mock(return_value=(expected, None)))
+    state = NS(tp=tp, prefill=True, shards={"test": {"_gqaw": (weight, None)}})
+    assert ReplicatedProjections.gqa(layer, state, hidden) is expected
     assert fused.call_args.args[2:] == ("group", size)
-    state.gather.assert_not_called()
+    gather.assert_not_called()
+    layer.qkv_proj.assert_not_called()
 
     state.prefill = False
-    result, _ = collectives.project(state, hidden, weight, True)
-    torch.testing.assert_close(result, expected)
-    state.gather.assert_called_once_with(hidden)
-
-    state.layout.split_rows = False
-    state.prefill = True
-    result, _ = collectives.project(state, hidden, weight, True)
-    torch.testing.assert_close(result, hidden @ weight.t())
+    assert ReplicatedProjections.gqa(layer, state, hidden) is expected
+    layer.qkv_proj.assert_called_once_with(gathered)
+    gather.assert_called_once_with(hidden)
     fused.assert_called_once()
-    state.gather.assert_called_once()
+    projection = Mock(weight=weight)
+    result = tp.project_output(projection, gathered, prefill=False)
+    projection.assert_not_called()
+    scatter.assert_called_once()
+    torch.testing.assert_close(scatter.call_args.args[0], expected)
+    torch.testing.assert_close(result, expected[:2])
+
+
+@pytest.mark.parametrize("native,sp", [(True, True), (True, False), (False, False)])  # type: ignore[misc]
+def test_full_input_has_one_reduction(
+    native: bool, sp: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    group = NS(world_size=4, rank_in_group=3)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: group))
+    policy = MoEParallelPolicy(4, sp, native=native)
+    tp = collectives.TensorParallelContext(policy, fuse_gather=True, fuse_scatter=True)
+    assert not tp.fuse_gather and not tp.fuse_scatter
+    assert tp.input_rows(128, prefill=False) == (0, 128, None)
+    hidden = torch.ones(128, 3)
+    assert tp.gather_input(hidden) is hidden
+    projection = Mock(return_value=(hidden, None))
+    assert tp.project_output(projection, hidden, prefill=True) is hidden
+    projection.assert_called_once_with(hidden)
+    group.world_size = 2
+    with pytest.raises(ValueError, match="communicator size"):
+        collectives.TensorParallelContext(policy)

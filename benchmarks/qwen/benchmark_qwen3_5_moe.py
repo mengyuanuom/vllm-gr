@@ -14,6 +14,7 @@ from vllm.inputs import tokens_input
 
 import vllm_gr
 from vllm_gr.entrypoints.gr import GRLLM
+from vllm_gr.platforms.ascend.beam.parallel import MoEParallelPolicy
 from vllm_gr.sampling_params import BeamSearchParams
 
 
@@ -26,9 +27,8 @@ def main():
     backend = os.environ.get("Q35_BACKEND", "native")
     if backend not in ("native", "replicated") or (cards == 1 and mode != "tp"):
         raise ValueError("Expected native or replicated backend; SP requires multiple NPUs")
-    native = backend == "native" and cards > 1
-    ep = native and mode == "tp_sp"
-    policy = f"native_{mode}" if native else mode
+    parallel = MoEParallelPolicy(cards, mode == "tp_sp", backend == "native" and cards > 1)
+    policy = f"native_{mode}" if parallel.native else mode
     print(
         "Q35_CONFIG",
         "TP",
@@ -36,7 +36,7 @@ def main():
         "SP",
         cards if mode == "tp_sp" else 1,
         "EP",
-        cards if ep else 1,
+        parallel.ep_size,
         "policy",
         policy,
     )
@@ -83,9 +83,9 @@ def main():
     with GRLLM(
         additional_config={
             "multistream_overlap_shared_expert": True,
-            "enable_flashcomm1": ep,
+            "enable_flashcomm1": parallel.native_sp,
         },
-        enable_expert_parallel=ep,
+        enable_expert_parallel=parallel.ep_size > 1,
         model=os.environ["Q35_MODEL"],
         gr=gr,
         attention_config={"backend": "CUSTOM"},

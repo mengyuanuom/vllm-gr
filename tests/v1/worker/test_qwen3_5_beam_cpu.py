@@ -66,15 +66,21 @@ def test_scoped_attention(override: bool, fail: bool) -> None:
 @pytest.mark.parametrize("size", [1, 2, 4, 8])  # type: ignore[misc]
 @pytest.mark.parametrize("split", [False, True])  # type: ignore[misc]
 def test_graph_stage_ownership(size: int, split: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.platforms.ascend.beam.parallel import MoEParallelPolicy
+    from vllm_gr.v1.worker.npu.v2.parallel.collectives import TensorParallelContext
     from vllm_gr.v1.worker.npu.v2.qwen3_5.state import HybridState
-    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.state import ShardedState
+    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.state import TPState
 
     if size == 1:
         graph = HybridState(None)
     else:
-        group = SimpleNamespace(world_size=size, rank_in_group=size - 1)
+        group = SimpleNamespace(
+            world_size=size,
+            rank_in_group=size - 1,
+            all_gather=lambda value, dim: torch.arange(size).view(-1, 1),
+        )
         monkeypatch.setattr("vllm.distributed.get_tp_group", lambda: group)
-        graph = ShardedState(None, size, split)
+        graph = TPState(None, TensorParallelContext(MoEParallelPolicy(size, split, native=False)))
     graph.expected_layers = (0, 0, 0)
     monkeypatch.setenv(graph.xattention_flag, "1")
     factor = size if split else 1
@@ -96,7 +102,6 @@ def test_graph_stage_ownership(size: int, split: bool, monkeypatch: pytest.Monke
                     assert graph.partition.rows == 128 // size
                 else:
                     assert graph.partition is None
-                    monkeypatch.setattr(graph, "gather", lambda row: torch.arange(size).view(-1, 1))
                     assert graph._selected_hidden(torch.zeros(3, 1)).item() == size - 1
         graph.set_parents(torch.zeros(128, dtype=torch.long))
     view.kind, view.stage_index = "prefill", 0
