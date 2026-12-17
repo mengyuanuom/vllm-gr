@@ -5,14 +5,31 @@ runtime. Use local text weights and a tokenizer-matched SID directory with
 `qwen-sid-map.json` and `qwen-sid-table.safetensors`. The scripts do not
 download weights or install vendor operators.
 
+Run from the repository root in an activated Ascend environment. Choose
+the launcher for your model and a device list assigned to your job.
+
+| Model | NPUs | Driver | Default GQA Decode |
+| --- | --- | --- | --- |
+| Qwen3.5-0.8B | 1 | [Dense](benchmark_qwen3_5.py) | Reference |
+| Qwen3.5-35B-A3B | 1, 2, 4 or 8 | [MoE](benchmark_qwen3_5_moe.py) | XAttention 128 |
+
 ## Dense 0.8B
 
-Set `GR_QWEN3_5_MODEL`, `GR_QWEN3_5_ARTIFACT` and `GR_QWEN3_5_OPP` (the
-custom_transformer vendor directory). Run from the repository root.
+The dense driver sets `gr_qwen3_5_dense=True` and uses one NPU. Its
+[launcher](run_qwen3_5_a5.sh) defaults to eager execution. Set
+`GR_QWEN3_5_EAGER=0` for Prefill and Decode graphs.
 
 ```bash
-GR_QWEN3_5_DEVICE=0 GR_QWEN3_5_EAGER=0 bash benchmarks/qwen/run_qwen3_5_a5.sh
+export GR_QWEN3_5_MODEL=/path/to/Qwen3.5-0.8B
+export GR_QWEN3_5_ARTIFACT=/path/to/matching-video-table
+export GR_QWEN3_5_OPP=/path/to/opp-v034-a5/vendors/custom_transformer
+export GR_QWEN3_5_DEVICE=4 GR_QWEN3_5_EAGER=0
+GR_QWEN3_5_XATTENTION=0 bash benchmarks/qwen/run_qwen3_5_a5.sh
 ```
+
+The launcher sets up FLA and custom transformer operators. To enable
+XAttention, load the matching xLLM extension and operator package in the
+shell and set `GR_QWEN3_5_XATTENTION=1` on the command above.
 
 ## MoE 35B-A3B
 
@@ -26,6 +43,10 @@ environment, add its directory to `PYTHONPATH`. Use `Q35_CANN_ENV`,
 the local HCCL topology file.
 
 ```bash
+export Q35_MODEL=/path/to/Qwen3.5-35B-A3B
+export Q35_ARTIFACT=/path/to/matching-video-table
+export Q35_OPS_ROOT=/path/to/q35-assets
+export PYTHONPATH="$PWD:$Q35_OPS_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 0
 bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 0,1
 bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 0,1,2,3
@@ -39,16 +60,26 @@ four devices. Use explicit device IDs on shared hosts.
 
 ### Parallel execution
 
-The device list sets the TP degree. Multiple devices enable sequence
-parallelism and expert parallelism by default. Use `--disable-sp` for
-tensor parallelism alone. To keep all experts on each rank, pass
-`--replicate-experts`. This requires enough memory on every selected
-NPU to store the full expert weights. Use `--plan` to check placement
-without loading weights.
+The [MoE launcher](run_qwen3_5_moe_a5.sh) uses native vLLM TP with one
+rank per device. Both phases use the TP group. PCP, DCP, PP and DP remain
+at one. Replication requires enough memory for all experts on each rank.
+
+| Flags after `--devices 4,5,6,7` | TP / SP / EP | Row partitioning | Expert placement |
+| --- | --- | --- | --- |
+| None | 4 / 4 / 4 | FlashComm1 in the decoder | Native EP |
+| `--replicate-experts` | 4 / 4 / 1 | GR before the decoder | Full set per rank |
+| `--disable-sp` | 4 / 1 / 1 | Full rows | Native TP layers |
+| Both flags | 4 / 1 / 1 | Full rows | Full set per rank |
 
 ```bash
-bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 4,5,6,7 --replicate-experts
+unset Q35_CARDS Q35_DEVICES Q35_PARALLEL Q35_REPLICATE_EXPERTS
+run=benchmarks/qwen/run_qwen3_5_moe_a5.sh
+bash "$run" --devices 4,5,6,7 --plan
+bash "$run" --devices 4,5,6,7 --replicate-experts --plan
 ```
+
+Remove `--plan` to run a configuration. Check both `EP` and
+`replicate_experts` to determine expert placement.
 
 For Python callers, pass the device count as `tensor_parallel_size` and
 set `hf_overrides["gr_qwen35_parallel"]` to `tp` or `tp_sp`. Set
@@ -72,7 +103,7 @@ exceeds two. SP does not create independent Beam searches.
 Dense and MoE models use the same GDN and GQA kernels on one or more ranks.
 The Qwen3.5 layout records the local head counts. The projection helpers
 choose local linear operations, native TP layers or fused collectives.
-A single NPU needs no distributed group.
+The single-device path skips the GR multi-rank context.
 
 GQA Decode on the MoE launcher uses XAttention by default. With replicated experts, GDN packs
 the Decode projections. With SP enabled as well, Prefill fuses AllGather
@@ -83,6 +114,35 @@ are read. The native model owns the checkpoint keys and parameter storage.
 The Beam decoder references its norms, projections, caches and MLPs. It uses
 the Ascend decoder forward with Beam-aware attention modules, leaving the
 original model and its forward methods available for ordinary execution.
+
+### Where the parallel operations run
+
+Follow a four-device run with replicated experts and SP through these
+entry points. The default EP path passes full rows to the decoder and lets
+FlashComm1 split them internally. Applying both splits would drop rows.
+
+| Step | Code | Behavior to preserve |
+| --- | --- | --- |
+| Resolve placement | [MoEParallelPolicy](../../vllm_gr/platforms/ascend/beam/parallel.py) and [Qwen35MoESpec](../../vllm_gr/platforms/ascend/beam/qwen3_5_moe.py) | Choose one owner for row partitioning. Bind the worker to the configured TP size. |
+| Load weights | [Loader](../../vllm_gr/v1/worker/npu/v2/qwen3_5/loader.py), [experts](../../vllm_gr/v1/worker/npu/v2/qwen3_5/experts.py) and [weights](../../vllm_gr/v1/worker/npu/v2/qwen3_5/weights.py) | Replicate the embedding, LM head and experts. Avoid splitting native TP weights twice. |
+| Select rows | [HybridState.prepare_stage](../../vllm_gr/v1/worker/npu/v2/qwen3_5/state.py) | Narrow token IDs to 2,560 Prefill rows or 32 Decode rows. Keep global positions. |
+| Project inputs | [Projections](../../vllm_gr/v1/worker/npu/v2/qwen3_5/projections.py) and [TensorParallelContext](../../vllm_gr/v1/worker/npu/v2/parallel/collectives.py) | Gather rows in rank order. Reuse the gathered input for GDN's `in_proj_ba`. Each rank processes all rows for its local heads. |
+| Project outputs | `TensorParallelContext.project_output` | Compute a local partial product and perform one ReduceScatter. Local MoE must not sum different rows across ranks. |
+| Select candidates | [BeamPartition](../../vllm_gr/v1/worker/npu/v2/parallel/partition.py) and [Beam runner](../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | Keep the global last prompt row. In Decode, gather candidate IDs, score bits and validity flags in rank order before global Beam selection. |
+
+### Integrating a shared parallel backend
+
+Start with the TP group and projection calls in `TensorParallelContext`.
+Preserve rank order, local head ownership and the option to return gathered
+inputs with the projection. A fallback can gather first and then multiply.
+Only one component should reduce an output projection. Native row-parallel
+layers already own that operation for full worker inputs.
+
+Keep expert placement explicit at weight load and execution. Native EP owns
+dispatch and combination. The replicated runner skips the final TP sum
+because each SP rank owns different rows. Both paths use global Beam parent
+indices. Replacing the collectives alone leaves Ascend dependencies in GDN,
+expert routing, forward context and the worker lifecycle.
 
 ### Beam execution and shape constraints
 
@@ -118,3 +178,13 @@ These options do not enable dynamic Beam schedules.
 The driver uses a synthetic prompt. Read `PERF` as P50 and P95 in milliseconds
 after five warmup calls and 30 measured calls. These timings do not measure
 recommendation quality.
+
+Check `RUNTIME` for the imported code and `GR_STAGE_GRAPH` replay events
+for steps 0, 1 and 2 on each rank. The default EP configuration can log
+128 input rows during Decode even with SP enabled. The replicated SP
+configuration logs 32 local rows on four ranks.
+
+For a backend change, hold the layout, weights, token IDs, catalog and
+operator mode fixed. Compare the ordered `BEAMS` IDs and cumulative scores
+separately from latency. The launcher reports the last request's candidates.
+To check repeatability, record the candidates for every request.
