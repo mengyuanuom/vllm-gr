@@ -3,7 +3,6 @@
 import os
 
 import torch
-from torch.nn.functional import linear
 from vllm_ascend.attention.gdn import (
     PAD_SLOT_ID,
     DeviceOperator,
@@ -13,7 +12,6 @@ from vllm_ascend.attention.gdn import (
     recurrent_gated_delta_rule,
 )
 
-from ..parallel.collectives import output_project, project
 from .gate8 import flat_gate, gate8
 from .local_chunk import chunk_gated_delta_rule
 from .weights import gdn_weights
@@ -27,16 +25,9 @@ def forward(self, st, hidden_states, output=None):
     st.seen.add(name)
     if "_tp_weights" not in cache:
         cache["_tp_weights"] = gdn_weights(self, st.layout)
-    wq, wb, wc, al, dt, wo = cache["_tp_weights"]
-    if not st.prefill and os.getenv("Q35_PACK_DECODE") == "1":
-        if "_packed_qkvzba" not in cache:
-            cache["_packed_qkvzba"] = torch.cat((wq, wb), 0)
-        packed, x = project(st, hidden_states, cache["_packed_qkvzba"], True)
-        qkvz, gates = packed.split([wq.shape[0], wb.shape[0]], -1)
-    else:
-        qkvz, x = project(st, hidden_states, wq, True)
-        gates = linear(x, wb)
-    n = x.shape[0]
+    _, _, wc, al, dt, _ = cache["_tp_weights"]
+    qkvz, gates = st.projections.gdn(self, st, hidden_states)
+    n = qkvz.shape[0]
     if n != st.total_rows:
         raise RuntimeError("GDN input does not contain all token rows")
     _, value_heads = st.layout.head_slice(32)
@@ -47,8 +38,8 @@ def forward(self, st, hidden_states, output=None):
     if value_heads == 8 and FAST_GATE == "flat" and n in (10240, 128):
         if "_flat_constants" not in cache:
             cache["_flat_constants"] = (al.repeat(256), dt.repeat(256))
-        la, da = cache["_flat_constants"]
         b, a = gates.chunk(2, -1)
+        la, da = cache["_flat_constants"]
         g, beta = flat_gate(la, a.contiguous(), b.contiguous(), da)
     elif value_heads == 8 and FAST_GATE == "1" and n in (10240, 128):
         g, beta = gate8(al, gates, dt)
@@ -57,8 +48,8 @@ def forward(self, st, hidden_states, output=None):
         g, beta = DeviceOperator.fused_gdn_gating(al, a.contiguous(), b.contiguous(), dt)
     qkv = qkv.contiguous()
     if st.prefill:
-        conv = x.new_zeros((1, 3, conv_width))
-        state = x.new_zeros((1, value_heads, 128, 128), dtype=self.kv_cache[1].dtype)
+        conv = hidden_states.new_zeros((1, 3, conv_width))
+        state = hidden_states.new_zeros((1, value_heads, 128, 128), dtype=self.kv_cache[1].dtype)
     else:
         conv, state = (v.index_select(0, st.all_parents) for v in st.gdn[name])
     if st.prefill:
@@ -117,7 +108,4 @@ def forward(self, st, hidden_states, output=None):
     if not st.is_last:
         st.gdn[name] = (conv, state)
     norm = self.norm(o.reshape(-1, 128), z.reshape(-1, 128)).reshape(n, v_width)
-    if output is None:
-        output = torch.empty_like(hidden_states)
-    output_project(st, norm, wo, output)
-    return output
+    return st.projections.output(self.out_proj, st, norm, output)

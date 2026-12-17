@@ -7,17 +7,19 @@ from ..qwen3_5.layout import MOE_35B
 
 
 class Qwen35MoEAdapter(Qwen35Adapter):
-    """TP/SP uses local candidate rows and only rank zero returns results."""
+    """Select the projection and row owner once, before capturing any graph."""
 
-    def __init__(self, size, sequence_parallel):
+    def __init__(self, size, sequence_parallel, *, native=False):
+        self.native = native
         self.size = size
         self.sequence_parallel = sequence_parallel
         super().__init__(layout=MOE_35B)
 
     def _create_graph(self, config):
-        from .graph import ShardedGraph
+        from .graph import NativeGraph, ShardedGraph
 
-        return ShardedGraph(config, self.size, self.sequence_parallel)
+        graph_cls = NativeGraph if self.native else ShardedGraph
+        return graph_cls(config, self.size, self.sequence_parallel)
 
     @property
     def partition(self):

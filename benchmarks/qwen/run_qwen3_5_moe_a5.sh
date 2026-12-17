@@ -8,6 +8,7 @@ die() { echo "$*" >&2; exit 2; }
 plan=0
 while (( $# )); do
     case "$1" in
+        --backend) Q35_BACKEND=${2:?Missing parallel backend}; shift 2 ;;
         --tp) Q35_CARDS=${2:?Missing TP degree}; shift 2 ;;
         --devices) Q35_DEVICES=${2:?Missing device list}; shift 2 ;;
         --enable-sp) Q35_PARALLEL=tp_sp; shift ;;
@@ -47,6 +48,15 @@ if [[ $Q35_CARDS == 1 ]]; then
     unset RANK_TABLE_FILE
 fi
 
+export Q35_BACKEND=${Q35_BACKEND:-native}
+case "$Q35_BACKEND" in
+    native|replicated) ;;
+    *) die "Q35_BACKEND must be native or replicated" ;;
+esac
+flashcomm=0
+if [[ $Q35_BACKEND == native && $Q35_PARALLEL == tp_sp ]]; then flashcomm=1; fi
+export VLLM_ASCEND_ENABLE_FLASHCOMM1=$flashcomm
+
 # Select operators by execution mode. Single-device and sharded adapters
 # currently consume different XAttention flags.
 xa=${VLLM_GR_QWEN35_XATTENTION:-1}
@@ -55,9 +65,13 @@ export VLLM_GR_QWEN35_XATTENTION=$xa GR_QWEN3_5_XATTENTION=$xa GR_QWEN3_5_EAGER=
 export Q35_FAST_H=${Q35_FAST_H:-0} Q35_GATE8=${Q35_GATE8:-0}
 export Q35_RS=${Q35_RS:-0} Q35_PACK_DECODE=${Q35_PACK_DECODE:-1}
 export Q35_AG=${Q35_AG:-1}
-if [[ $Q35_PARALLEL == tp ]]; then Q35_AG=0; fi
+if [[ $Q35_BACKEND == native ]]; then
+    export Q35_AG=0 Q35_RS=0 Q35_PACK_DECODE=0
+elif [[ $Q35_PARALLEL == tp ]]; then
+    Q35_AG=0
+fi
 [[ $xa =~ ^[01]$ && $Q35_AG =~ ^[01]$ ]] || die "Expected 0 or 1 for XAttention and Q35_AG"
-echo "Q35_PLAN devices=$ASCEND_RT_VISIBLE_DEVICES cards=$Q35_CARDS parallel=$Q35_PARALLEL xa=$xa ag=$Q35_AG"
+echo "Q35_PLAN devices=$ASCEND_RT_VISIBLE_DEVICES cards=$Q35_CARDS parallel=$Q35_PARALLEL xa=$xa ag=$Q35_AG backend=$Q35_BACKEND ep=$flashcomm flashcomm=$flashcomm"
 if (( plan )); then exit 0; fi
 
 : "${Q35_MODEL:?Set Q35_MODEL to the 35B checkpoint}"
@@ -90,7 +104,6 @@ for vendor in "${vendors[@]}"; do
     export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 done
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
-export VLLM_ASCEND_ENABLE_FLASHCOMM1=0
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=4 VLLM_ENABLE_V1_MULTIPROCESSING=0
 export HCCL_CONNECT_TIMEOUT=180 HCCL_OP_EXPANSION_MODE=CCU_MS
 if [[ "$Q35_CARDS" != 1 ]]; then

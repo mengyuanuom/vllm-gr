@@ -10,6 +10,7 @@ from .qwen3_5_moe import Qwen35MoESpec
 
 _SPECS: tuple[BeamAdapterSpec, ...] = (
     Qwen35DenseSpec(),
+    *(Qwen35MoESpec(n, sp, native=True) for n in (2, 4, 8) for sp in (False, True)),
     *(Qwen35MoESpec(n, sp) for n in (1, 2, 4, 8) for sp in (False, True)),
 )
 

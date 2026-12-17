@@ -13,6 +13,7 @@ from .base import AscendBeamCapabilities, BeamModelAdapter
 class Qwen35MoESpec:
     group_size: int
     sequence_parallel: bool
+    native: bool = False
 
     @property
     def capabilities(self) -> AscendBeamCapabilities:
@@ -32,8 +33,13 @@ class Qwen35MoESpec:
         single = getattr(hf, "gr_qwen35_moe_single", False)
         four = getattr(hf, "qwen35_head_tp4", False)
         if mode is not None:
-            if single or four or mode != ("tp_sp" if self.sequence_parallel else "tp"):
+            expected_mode = "tp_sp" if self.sequence_parallel else "tp"
+            if self.native:
+                expected_mode = f"native_{expected_mode}"
+            if single or four or mode != expected_mode:
                 return False
+        elif self.native:
+            return False
         elif single is True and not four:
             if self.group_size != 1 or self.sequence_parallel:
                 return False
@@ -68,13 +74,14 @@ class Qwen35MoESpec:
             and getattr(pc, "prefill_context_parallel_size", 1) == 1
             and getattr(pc, "tensor_parallel_size", None) == self.group_size
             and getattr(pc, "world_size", self.group_size) == self.group_size
-            and not getattr(pc, "enable_expert_parallel", False)
+            and getattr(pc, "enable_expert_parallel", False)
+            == (self.native and self.sequence_parallel)
             and getattr(device, "device_type", None) == "npu"
             and getattr(cache, "enable_prefix_caching", None) is False
         )
 
     def model_load_context(self):
-        if self.group_size == 1:
+        if self.native or self.group_size == 1:
             return nullcontext()
         from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.experts import replicated_layers
 
@@ -88,4 +95,4 @@ class Qwen35MoESpec:
             return Qwen35Adapter(layout=MOE_35B)
         from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.adapter import Qwen35MoEAdapter
 
-        return Qwen35MoEAdapter(self.group_size, self.sequence_parallel)
+        return Qwen35MoEAdapter(self.group_size, self.sequence_parallel, native=self.native)

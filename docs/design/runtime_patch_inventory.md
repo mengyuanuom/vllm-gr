@@ -313,7 +313,8 @@ Risk: `medium`; process roles: `main`, `engine_core`, `worker`
 
 Scope: `backend`; backend ID: `ascend`
 
-Only the multi-rank Qwen3.5 MoE adapter temporarily binds the constructors
+The native TP and TP+SP+EP paths use unmodified model loading. Only the
+opt-in replicated multi-rank Qwen3.5 MoE path temporarily binds the constructors
 `qwen3_next.FusedMoEFactory`, `qwen3_next.Qwen3NextMLP` (shared branch),
 `qwen3_5.VocabParallelEmbedding` and `qwen3_5.ParallelLMHead` during loading.
 The native TP loader shards attention projections. Experts and vocabulary

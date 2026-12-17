@@ -307,7 +307,7 @@ patches:
   scope: backend
   backend_id: ascend
   installer: replicated_layers
-  activation: Explicit Qwen3.5 MoE multi-rank Beam model loading only
+  activation: Opt-in replicated Qwen3.5 multi-rank Beam loading only (never native TP or EP)
   validator_or_test: tests/v1/beam/test_qwen35_moe_cpu.py::test_factory_restores_after_load_failure
   process_roles: [worker]
   removal_condition: Native per-layer replication options for experts and vocabulary layers under TP

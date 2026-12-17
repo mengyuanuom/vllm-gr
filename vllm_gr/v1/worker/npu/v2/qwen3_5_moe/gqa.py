@@ -3,9 +3,7 @@
 import torch
 import torch_npu
 
-from ..parallel.collectives import output_project, project
 from ..qwen3_5.beam_state import reference_decode
-from .weights import gqa_weights
 
 
 def forward(self, st, positions, hidden_states, output=None):
@@ -14,12 +12,8 @@ def forward(self, st, positions, hidden_states, output=None):
     _, kv_heads = layout.head_slice(2)
     n = st.total_rows
     name = self.attn.layer_name
-    cache = st.shards.setdefault(name, {})
     st.seen.add(name)
-    if "_gqaw" not in cache:
-        cache["_gqaw"] = gqa_weights(self, layout)
-    w, wo = cache["_gqaw"]
-    qkv, _ = project(st, hidden_states, w, False)
+    qkv = st.projections.gqa(self, st, hidden_states)
     pos = st.full_pos if st.full_pos.ndim == 2 else st.full_pos[None].expand(3, -1)
     cs = self.rotary_emb.cos_sin_cache[pos].to(qkv)
     q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
@@ -85,9 +79,5 @@ def forward(self, st, positions, hidden_states, output=None):
             )
         else:
             o = reference_decode(q, pk, pv, k, v, self.attn.impl.scale)
-    if output is None:
-        output = torch.empty_like(hidden_states)
-    output_project(
-        st, o.reshape(n, heads * 256) * gate.sigmoid().reshape(n, heads * 256), wo, output
-    )
-    return output
+    gated = o.reshape(n, heads * 256) * gate.sigmoid().reshape(n, heads * 256)
+    return st.projections.output(self.o_proj, st, gated, output)

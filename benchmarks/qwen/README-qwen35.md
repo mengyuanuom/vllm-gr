@@ -32,25 +32,51 @@ bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 0,1,2,3
 bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 0,1,2,3,4,5,6,7
 ```
 
-Run one command at a time. Use `--plan` to print the operator policy without
-loading weights or initializing an NPU. The launcher infers the degree from
-`--devices`. An explicit `--tp N` must match the number of distinct IDs. With
-neither option it uses four devices. Single-device runs use TP1. Multi-device
-runs default to TP+SP. Use `--disable-sp` for pure TP or `--enable-sp` to
-override `Q35_PARALLEL=tp`. The corresponding environment variables are
-`Q35_CARDS`, `Q35_DEVICES` and `Q35_PARALLEL`.
+Run one command at a time. Add `--plan` to inspect the policy without
+initializing the NPU. The launcher infers TP from `--devices`. An explicit
+`--tp N` must match the number of distinct IDs. With neither option it uses
+four devices. Use explicit device IDs on shared hosts.
 
-The driver passes the device count as `tensor_parallel_size` and leaves PCP,
-DCP, PP and DP at one with EP disabled. The native TP group owns the collectives.
-vLLM loads rank-local GQA and GDN weights. The model retains full BF16 experts,
-embeddings and LM heads on each rank to keep different SP rows independent.
-Older launchers that set TP1 with PCP greater than one are incompatible.
+### Choose who owns parallelism
 
-In TP4+SP4 Decode, local row 0 corresponds to global beam rows 0, 32, 64
-and 96 on the four ranks. Concatenating vocabulary shards at that point
-would combine scores from different beams. Each rank projects its own 32
-rows against the complete vocabulary and applies the constraint locally.
-Ranks then gather the candidates in beam order for a single global search.
+| Launcher options (multi-device) | Model parallelism | Routed expert weights | Decode rows at the LM head |
+| --- | --- | --- | --- |
+| `--backend native` (default) | Ascend TP + FlashComm1 SP + EP | Sharded by expert | All beams on each rank, sharded vocabulary |
+| `--backend native --disable-sp` | Native TP only | TP-sharded matrices | All beams on each rank, sharded vocabulary |
+| `--backend replicated` | GR TP + SP | All experts local | Local beam rows, full vocabulary |
+| `--backend replicated --disable-sp` | GR TP only | All experts local | All beams, full vocabulary |
+
+`--enable-sp` and `--disable-sp` override `Q35_PARALLEL=tp_sp` or `tp`.
+`--backend` overrides `Q35_BACKEND`. The single-device path stays TP1 without
+SP or EP. PCP, DCP, PP and DP remain one. Do not allocate a PCP group for TP.
+
+```bash
+# Native FlashComm1 + expert parallelism
+bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 4,5,6,7
+# Native tensor parallelism without SP or EP
+bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 4,5,6,7 --disable-sp
+# Opt back into the replicated-expert and fused projection path
+bash benchmarks/qwen/run_qwen3_5_moe_a5.sh --devices 4,5,6,7 --backend replicated
+```
+
+With native SP, the launcher enables expert parallelism and FlashComm1
+together. Ascend owns the entry row split, per-layer gathers and reductions,
+expert dispatch and final row restoration. The GR adapter passes complete
+inputs into the model, calls the loaded parallel projections and receives
+complete hidden rows. It does not gather candidates a second time. The worker
+checks the loaded decoder and expert layout before capture. A mismatch stops
+the run instead of silently falling back to a different policy.
+
+For direct Python callers, pass the device count as `tensor_parallel_size`
+and set `hf_overrides["gr_qwen35_parallel"]` to `native_tp_sp` with
+`enable_expert_parallel=True` and `additional_config["enable_flashcomm1"]=True`,
+or `native_tp` with both disabled. The previous `tp` and `tp_sp` overrides
+continue to select the replicated implementation on multiple devices.
+
+With replicated SP, local row 0 represents beam rows 0, 32, 64 and 96 on
+the four ranks. Each rank projects its own 32 rows against the full
+vocabulary and applies the constraint locally. GR gathers candidates in
+beam order before advancing the global search.
 
 | TP | GQA Q/KV heads per rank | GDN K/V heads | SP Prefill/Decode rows |
 | --- | --- | --- | --- |
@@ -59,19 +85,16 @@ Ranks then gather the candidates in beam order for a single global search.
 | 4 | 4/1 | 4/8 | 2560/32 |
 | 8 | 2/1 | 2/4 | 1280/16 |
 
-TP keeps all rows on each device and sums the partial output projections with
-AllReduce. TP with SP gathers input rows for head-parallel projection and
-reduce-scatters partial outputs before the replicated experts. Only SP gathers
-rank-local Decode candidates. Adjacent TP ranks share a KV head when TP exceeds
-two. SP splits rows within the block. It does not partition the Beam search.
+The SP counts describe rows at normalization and MoE. Attention operates on
+all rows for each rank's heads. Neighboring ranks share a KV head when TP
+exceeds two. SP does not create independent Beam searches.
 
-All degrees use XAttention for both GQA Decode steps. The shared prompt must
-fill whole 128-token pages. Multi-device runs pack the GDN Decode projections
-and use native GDN state updates by default. The shared expert can overlap
-with routed experts. TP+SP fuses AllGather and MatMul during Prefill on
-2, 4 and 8 devices. Set `Q35_AG=0` for a same-layout comparison with separate
-operations. Decode gathers rows before the projection. Pure TP and single
-device runs skip the input gather.
+Both policies use XAttention for GQA Decode by default and retain the GDN
+and GQA parent histories. The replicated TP+SP option additionally enables
+fused Prefill AllGather + MatMul (`Q35_AG=1`) and packs GDN Decode projections
+(`Q35_PACK_DECODE=1`). Set either to zero to disable it. The native backend
+disables GR's explicit communication fusions and projection packing. The
+vendor parallel linears and decoder own these operations.
 
 ### Beam execution and shape constraints
 
@@ -93,4 +116,9 @@ These options do not enable dynamic Beam schedules.
 
 The driver uses a synthetic prompt. Read `PERF` as P50 and P95 in milliseconds
 after five warmup calls and 30 measured calls. These timings do not measure
-recommendation quality. Enable debug logging to inspect graph replay.
+recommendation quality. Check the native layout log for TP, SP, EP and the
+number of validated layers on each rank. The first ACL graph replay of each
+stage is logged at INFO. Its local row count is the model input size. Native
+SP splits rows *inside* the model, so all 128 Decode rows appear at its
+boundary. The replicated SP path splits them before model entry. Enable
+debug logging to inspect subsequent replays.

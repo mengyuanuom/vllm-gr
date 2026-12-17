@@ -335,6 +335,118 @@ def test_invalid_parallel_mode(config: NS, size: int, mode: str | bool) -> None:
         validate_gr_execution_runtime(config)
 
 
+@pytest.mark.parametrize("size", [2, 4, 8])  # type: ignore[misc]
+@pytest.mark.parametrize("sp", [False, True])  # type: ignore[misc]
+def test_native_parallel_contract(
+    config: NS, size: int, sp: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.projections import NativeProjections
+
+    hf = config.model_config.hf_config
+    del hf.qwen35_head_tp4
+    hf.gr_qwen35_parallel = "native_tp_sp" if sp else "native_tp"
+    pc = config.parallel_config
+    pc.world_size = pc.tensor_parallel_size = size
+    pc.enable_expert_parallel = sp
+    validate_gr_execution_runtime(config)
+    spec = resolve_beam_adapter(config)
+    group = NS(world_size=size, rank_in_group=size - 1)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: group))
+    with spec.model_load_context():
+        adapter = spec.create()
+    graph = adapter._create_graph(config)
+    adapter.graph = graph
+    assert graph.projections is NativeProjections
+    assert not adapter.returns_output
+    for prompt, count in [(True, 10240), (False, 128)]:
+        graph.prefill = prompt
+        graph.total_rows = count
+        graph._configure_rows()
+        assert graph.rows == count and graph.start == 0
+        assert adapter.partition is None
+    moe = NS(is_sequence_parallel=sp, ep_size=size if sp else 1)
+    layer = NS(use_attn_reduce_scatter_for_moe=sp, mlp=NS(experts=NS(moe_config=moe)))
+    graph._validate_layers([layer] * 40)
+    layer.use_attn_reduce_scatter_for_moe = not sp
+    with pytest.raises(RuntimeError, match="SP/EP"):
+        graph._validate_layers([layer] * 40)
+    pc.enable_expert_parallel = not sp
+    assert resolve_beam_adapter(config) is None
+
+
+def test_native_projections_delegate_to_loaded_parallel_linears() -> None:
+    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe.projections import NativeProjections
+
+    x = torch.arange(8).reshape(2, 4)
+    layer = NS(
+        qkv_proj=Mock(return_value=(x, None)),
+        in_proj_qkvz=Mock(return_value=(x, None)),
+        in_proj_ba=Mock(return_value=(x, None)),
+        out_proj=Mock(return_value=(x, None)),
+    )
+    # No process group on this object: the model, not GR, owns the collectives.
+    state = NS()
+    assert NativeProjections.gqa(layer, state, x) is x
+    qkvz, ba = NativeProjections.gdn(layer, state, x)
+    assert qkvz is x and ba is x
+    target = torch.empty_like(x)
+    assert NativeProjections.output(layer.out_proj, state, x, target) is target
+    torch.testing.assert_close(target, x)
+    for proj in vars(layer).values():
+        proj.assert_called_once_with(x)
+
+
+def test_native_gqa_prefill_tracks_layer_and_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    from vllm_gr.v1.worker.npu.v2.qwen3_5_moe import projections
+
+    # Load the NPU-only kernel with CPU stand-ins without caching a fake
+    # torch_npu in the real GQA module for subsequent tests.
+    tokens = 2
+    q = torch.zeros(tokens, 4, 256)
+    k = torch.zeros(tokens, 1, 256)
+    split = Mock(return_value=(q, k, k, q))
+    monkeypatch.setattr(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", split, raising=False)
+    fia = Mock(return_value=(q, None))
+    monkeypatch.setitem(sys.modules, "torch_npu", NS(npu_fused_infer_attention_score_v2=fia))
+    spec = spec_from_file_location(
+        f"{projections.__package__}._test_gqa", Path(projections.__file__).with_name("gqa.py")
+    )
+    assert spec is not None and spec.loader is not None
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    state = NS(
+        layout=ParallelLayout(4, 0, True),
+        projections=projections.NativeProjections,
+        total_rows=tokens,
+        prefill=True,
+        full_pos=torch.arange(tokens),
+        seen=set(),
+        prefix_kv={},
+        mask=None,
+    )
+    x = torch.zeros(tokens, 2048)
+    layer = NS(
+        config=NS(rms_norm_eps=1e-6),
+        attn=NS(layer_name="gqa.3", impl=NS(scale=1.0)),
+        qkv_proj=Mock(return_value=(x, None)),
+        o_proj=Mock(return_value=(x, None)),
+        q_norm=NS(weight=torch.zeros(256)),
+        k_norm=NS(weight=torch.zeros(256)),
+        rotary_emb=NS(
+            cos_sin_cache=x,
+            mrope_section=[1, 1, 1],
+            mrope_interleaved=False,
+            rotary_dim=64,
+        ),
+    )
+    assert module.forward(layer, state, state.full_pos, x) is x
+    assert state.seen == {"gqa.3"}
+    assert state.prefix_kv["gqa.3"][0].shape == (tokens, 1, 256)
+    fia.assert_called_once()
+
+
 def test_legacy_and_explicit_mode_are_mutually_exclusive(config: NS) -> None:
     config.model_config.hf_config.gr_qwen35_parallel = "tp"
     assert resolve_beam_adapter(config) is None
@@ -443,16 +555,21 @@ def test_launcher_operator_policy(size: int) -> None:
     result = _launch_plan("--devices", devices)
     assert result.returncode == 0, result.stderr
     mode = "tp_sp" if size > 1 else "tp"
-    assert f"cards={size} parallel={mode} xa=1 ag={int(size > 1)}" in result.stdout
+    assert f"cards={size} parallel={mode} xa=1 ag=0 backend=native" in result.stdout
+    assert f"ep={int(size > 1)} flashcomm={int(size > 1)}" in result.stdout
+    replica = _launch_plan("--devices", devices, "--backend", "replicated")
+    assert replica.returncode == 0, replica.stderr
+    assert f"ag={int(size > 1)} backend=replicated ep=0 flashcomm=0" in replica.stdout
     pure_tp = _launch_plan("--devices", devices, "--disable-sp")
     assert pure_tp.returncode == 0, pure_tp.stderr
-    assert "parallel=tp xa=1 ag=0" in pure_tp.stdout
+    assert "parallel=tp xa=1 ag=0 backend=native ep=0 flashcomm=0" in pure_tp.stdout
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
     "args",
     [
         ("--devices", "0,0"),
+        ("--backend", "unknown"),
         ("--devices", "0,1,2"),
         ("--devices", "0", "--enable-sp"),
         ("--devices", "0,1", "--tp", "4"),

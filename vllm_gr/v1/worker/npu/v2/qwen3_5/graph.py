@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Shared single-device and TP graph banks for Prefill, Decode 1 and Decode 2."""
 
-import logging
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -10,10 +9,12 @@ from types import SimpleNamespace
 
 import torch
 
+from vllm_gr.logger import init_logger
+
 from .beam_state import capture_context, scoped_attention, xattention_decode_metadata
 from .layout import DENSE_08
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 
 
 class HybridState:
@@ -75,8 +76,11 @@ class HybridState:
         self.seen.clear()
         self._configure_rows()
         yield
-        if (len(self.seen), len(self.gdn), len(self.prefix_kv)) != self.expected_layers:
-            raise RuntimeError("Missing hybrid layers in the Beam graph")
+        actual = (len(self.seen), len(self.gdn), len(self.prefix_kv))
+        if actual != self.expected_layers:
+            raise RuntimeError(
+                f"Missing hybrid layers in the Beam graph: got {actual}, expected {self.expected_layers}"
+            )
 
     def _initialize_metadata(self, device):
         if self.prefill:
@@ -173,7 +177,8 @@ class HybridGraph(HybridState):
                 self.decode_lengths = torch.ones_like(self.query_start)
                 self.decode_lengths[0].zero_()
             return self._selected_hidden(self._model_forward(model, ids, pos))
-        if self.step not in self.entries:
+        first_replay = self.step not in self.entries
+        if first_replay:
             self.entries[self.step] = self._capture(model, ids, pos)
         entry = self.entries[self.step]
         entry.input_ids.copy_(ids)
@@ -189,7 +194,8 @@ class HybridGraph(HybridState):
             entry.graph.replay()
         self.gdn, self.prefix_kv, self.suffix_kv = (dict(mapping) for mapping in entry.state)
         self.seen = set(entry.seen)
-        logger.debug(
+        log_replay = logger.info if first_replay else logger.debug
+        log_replay(
             f"QWEN_ACL_GRAPH rank={self.rank} event=replay step={self.step} "
             f"global_rows={self.total_rows} local_rows={self.rows} "
             f"attention={'fia' if self.prefill else ('xattention' if self.use_xattention else 'reference')}",

@@ -23,7 +23,23 @@ def main():
     mode = os.environ.get("Q35_PARALLEL", "tp" if cards == 1 else "tp_sp")
     if cards not in (1, 2, 4, 8) or mode not in ("tp", "tp_sp"):
         raise ValueError("Expected Q35_CARDS=1/2/4/8 and Q35_PARALLEL=tp/tp_sp")
-    print("Q35_CONFIG", "TP", cards, "SP", cards if mode == "tp_sp" else 1)
+    backend = os.environ.get("Q35_BACKEND", "native")
+    if backend not in ("native", "replicated") or (cards == 1 and mode != "tp"):
+        raise ValueError("Expected native or replicated backend; SP requires multiple NPUs")
+    native = backend == "native" and cards > 1
+    ep = native and mode == "tp_sp"
+    policy = f"native_{mode}" if native else mode
+    print(
+        "Q35_CONFIG",
+        "TP",
+        cards,
+        "SP",
+        cards if mode == "tp_sp" else 1,
+        "EP",
+        cards if ep else 1,
+        "policy",
+        policy,
+    )
     length = int(os.environ.get("Q35_INPUT_LEN", "10240"))
     width = int(os.environ.get("Q35_BEAM_WIDTH", "128"))
     if not 2 <= length <= 10240 or not 1 <= width <= 128:
@@ -65,11 +81,15 @@ def main():
     )
     prompt = random.Random(42).choices(range(1000, 100000), k=length - 1)
     with GRLLM(
-        additional_config={"multistream_overlap_shared_expert": True},
+        additional_config={
+            "multistream_overlap_shared_expert": True,
+            "enable_flashcomm1": ep,
+        },
+        enable_expert_parallel=ep,
         model=os.environ["Q35_MODEL"],
         gr=gr,
         attention_config={"backend": "CUSTOM"},
-        hf_overrides={"gr_qwen35_parallel": mode},
+        hf_overrides={"gr_qwen35_parallel": policy},
         tensor_parallel_size=cards,
         dtype="bfloat16",
         language_model_only=True,
