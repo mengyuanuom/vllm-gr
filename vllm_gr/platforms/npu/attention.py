@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 import torch
@@ -17,6 +18,9 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.registry import register_backend
 from vllm.v1.kv_cache_layout import KVCacheLayout
+
+from . import qwen35_attention
+from .ops import xattention
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -110,7 +114,7 @@ class AscendAttentionBackend(AttentionBackend):
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
-        return [128]
+        return [128, 256]
 
     @classmethod
     def get_supported_kernel_block_sizes(
@@ -123,9 +127,16 @@ class AscendAttentionBackend(AttentionBackend):
         return (KVCacheLayout.LBNHC,)
 
 
-class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
-    decode_mode = "xllm"
+def decode_execution(head_size: int) -> ModuleType:
+    """Select the native execution module for the admitted head geometry."""
+    if head_size == 256:
+        return qwen35_attention
+    if head_size == 128:
+        return xattention
+    raise ValueError(f"Unsupported Ascend Beam head size: {head_size}")
 
+
+class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
     def __init__(
         self,
         num_heads: int,
@@ -154,11 +165,17 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         self.scale = scale
         self._gr_execution = None
 
-    def validate_execution(self, execution):
-        from .ops import xattention
+    @property
+    def decode_mode(self) -> str:
+        if decode_execution(self.head_size) is qwen35_attention:
+            return qwen35_attention.DECODE_MODE
+        return "xllm"
 
-        if execution is not xattention or not execution.is_available():
-            raise RuntimeError("Ascend Beam requires XAttention")
+    def validate_execution(self, execution):
+        if execution is not decode_execution(self.head_size) or not execution.is_available():
+            raise RuntimeError(
+                f"Ascend Beam requires {self.decode_mode} for head size {self.head_size}"
+            )
 
     def bind_gr_attention_execution(self, execution):
         self.validate_execution(execution)
@@ -182,10 +199,14 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
     ) -> torch.Tensor:
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("Ascend V2 does not support quantized attention outputs")
+        execution = self._gr_execution or decode_execution(self.head_size)
+        if execution is qwen35_attention:
+            result = execution.full_attention(
+                layer, query, key, value, kv_cache, attn_metadata, self.scale
+            )
+            output.copy_(result)
+            return output
         if isinstance(attn_metadata, BeamDecodeMetadata):
-            from .ops import xattention
-
-            execution = self._gr_execution or xattention
             suffix_k, suffix_v = attn_metadata.suffix_caches[layer.layer_name]
             result = execution.xattention_decode(
                 query,

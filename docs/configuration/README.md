@@ -300,9 +300,17 @@ For Python integration, use the [configuration example](#python) and
 [Beam settings](#beam-settings), [runner selection](#modelrunner-selection),
 and [token budgets](#batch-sizes-and-token-budgets) apply.
 
-Use a unimodal recommendation decoder with a uniform layer layout. Run in
-FP16 or BF16 with asynchronous scheduling and TP/PP/DP/DCP/PCP all equal to
-one. The logical Beam batch size must be in `gr.beam_batch_sizes`, subject to
+For uniform recommendation decoders, use FP16 or BF16 with asynchronous
+scheduling and TP/PP/DP/DCP/PCP all equal to one.
+[Qwen3.5 MoE text](../user_guide/qwen35_ascend.md) has a separate hybrid
+decoder path for one BF16 prompt on one Ascend 950 NPU. Set the native
+`mamba_cache_dtype` and `mamba_ssm_cache_dtype` arguments to `"bfloat16"`
+for the convolution history and recurrent state. It requires a single exact
+Prefill bucket and a fixed Beam width when graphs are enabled. Leave
+`gr.npu_decode_execution` unset so the native backend selects CANN FIA for
+Qwen3.5 and xLLM XAttention for supported 128-wide Qwen3 decoders.
+
+The logical Beam batch size must be in `gr.beam_batch_sizes`, subject to
 `max-num-active-seqs` when set. With `VLLM_ENABLE_STARTUP_PLAN=1`, Ascend GR
 adds the resolved device memory target, Beam workspace capacity, reserved
 memory, and graph capture plan to the native startup-plan fingerprint.

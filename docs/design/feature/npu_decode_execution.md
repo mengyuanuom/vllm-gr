@@ -22,11 +22,16 @@ and the winning tokens.
 
 ### Attention backend selection
 
-The native attention backend uses paged fused infer attention for Prefill.
-For each Beam Decode step, `cache_unshared_kv` appends new keys and values to
-the suffix bank. `x_attention` reads the shared paged prompt and each beam's
-suffix together. The operator binding checks the row count, KV geometry,
+For 128-wide heads, the native backend uses paged fused inference attention
+for Prefill. On each Decode step, `cache_unshared_kv` appends new keys and
+values to the suffix bank. `x_attention` reads the shared paged prompt and
+each beam's suffix together. The binding checks the row count, KV geometry,
 block table and Decode step before launching.
+
+For 256-wide Qwen3.5 heads, CANN FIA handles both phases. Each Decode step
+writes the new KV to the beam's suffix bank, gathers the shared prompt from
+the page table and masks other beams' suffixes. The worker reorders KV and
+GDN state using the same parent indices, including repeated parents.
 
 ### KV reorder
 
@@ -121,7 +126,9 @@ A graph owns a suffix KV bank for the configured Decode steps.
 FULL replay requires the exact request count and width, the captured bank,
 a prompt block table that fits, and a valid step. Equal row counts can still
 need different banks. For example, B=1/W=32 and B=2/W=16 use separate graphs.
-If a Beam step misses its graph, it can run eagerly.
+A missed graph can usually run eagerly. Qwen3.5 graph mode requires one
+exact Prefill bucket and a fixed Beam width. It rejects mismatches and
+does not switch to eager or PIECEWISE execution.
 [User-history KV](../../configuration/README.md#user-history-kv-residency)
 requires B=1, exact TND Prefill and FULL Decode. A missed required replay
 rejects the stage.
@@ -133,9 +140,16 @@ capture size, no LoRA adapters and no speculative decoding.
 
 ## Configuration
 
-Native Ascend uses the xLLM XAttention operator for Beam Decode.
-Setting `gr.npu_xllm_beam_decision: false` changes selection and KV reorder
-while retaining XAttention. See [Ascend execution limits](../../configuration/README.md#ascend-npu-execution-limits).
+Native Ascend selects xLLM XAttention (`xllm`) for 128-wide heads and CANN
+Fused Infer Attention (`fia`) for [Qwen3.5 MoE](../../user_guide/qwen35_ascend.md)
+with 256-wide heads. Leave `gr.npu_decode_execution` unset for Qwen3.5.
+Worker readiness and graph status report the selected attention mode.
+The separate `gr.npu_xllm_beam_decision` setting enables xLLM Beam selection
+on eligible Decode steps. Only the XAttention path can use the grouped
+in-place KV reorder. Qwen3.5 always uses `PackedSuffixKV.reorder_to` to
+gather suffix KV with the same parent indices used for GDN state.
+Changing this setting leaves the attention operator unchanged.
+See [Ascend execution limits](../../configuration/README.md#ascend-npu-execution-limits).
 
 ## Performance
 
@@ -165,6 +179,7 @@ separately with `bash tools/ci/run_native_npu_tests.sh merge`.
 | Component | Responsibility |
 | --- | --- |
 | [xllm Decode](../../../vllm_gr/platforms/npu/ops/xattention.py) | Runs fused Decode through XAttention and checks the Beam geometry. |
+| [Qwen3.5 attention](../../../vllm_gr/platforms/npu/qwen35_attention.py) | Runs FIA with a shared prompt and masks each beam's private suffix. |
 | [Ascend Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Executes and samples each stage, selects candidates and reorders suffix KV. |
 | [Suffix KV bank](../../../vllm_gr/platforms/npu/beam_state.py) | Holds Beam state and gathers parent suffix KV. |
 | [Ascend graph manager](../../../vllm_gr/platforms/npu/acl_graph.py) | Captures and replays Prefill and Beam Decode graphs. |

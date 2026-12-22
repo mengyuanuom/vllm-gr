@@ -875,10 +875,36 @@ def test_native_decode_mode_admission(native: SimpleNamespace, mode: str | None)
         npu_decode_execution=NPUDecodeExecution(mode) if mode is not None else None,
     ).write_to_vllm_config(config)
     if mode == "cascade":
-        with pytest.raises(ValueError, match="supports only XAttention"):
+        with pytest.raises(ValueError, match="does not support cascade Decode"):
             native.resolve_options(config)
     else:
         assert native.resolve_options(config) == {}
+
+
+@pytest.mark.parametrize("head_size, mode", [(128, "xllm"), (256, "fia")])  # type: ignore[misc]
+def test_native_decode_mode_readiness(
+    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, head_size: int, mode: str
+) -> None:
+    from tests.helpers.worker_readiness import config, worker_with_attention
+    from vllm_gr import platforms
+    from vllm_gr.platforms.npu.attention import AscendAttentionBackend
+    from vllm_gr.v1.worker.readiness import worker_backend_readiness
+
+    platform = native.AscendGRPlatform()
+    monkeypatch.setattr(platforms, "get_current_gr_platform", lambda **kw: platform)
+    worker = worker_with_attention(config(), AscendAttentionBackend)
+    layer = worker.model_runner._gr_attention_layers[0]
+    layer.impl = native.AscendAttentionImpl(4, head_size, head_size**-0.5, 2)
+    execution = platform.get_attention_execution(head_size)
+    other = platform.get_attention_execution(128 if head_size == 256 else 256)
+    with pytest.raises(RuntimeError, match=f"requires {mode}"):
+        layer.impl.bind_gr_attention_execution(other)
+    monkeypatch.setattr(execution, "is_available", lambda: True)
+    layer.impl.bind_gr_attention_execution(execution)
+    (record,) = worker_backend_readiness(worker)["attention_implementations"]
+    assert record["decode_mode"] == mode
+    layer.impl.release_gr_attention_execution(execution)
+    assert layer.impl.decode_mode == mode
 
 
 @pytest.mark.parametrize("backend", ["auto", "platform", "npu", "cpu", "cuda"])  # type: ignore[misc]

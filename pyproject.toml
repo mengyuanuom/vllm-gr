@@ -156,6 +156,8 @@ CANN = "CANN"
 arange_np = "arange_np"
 cann = "cann"
 fx_arange = "fx_arange"
+# Upstream Gated DeltaNet projection name.
+in_proj_ba = "in_proj_ba"
 
 [tool.typos.default.extend-words]
 # Vendor prefix in the Torch-MLU distribution alias.

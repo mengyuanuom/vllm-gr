@@ -401,8 +401,7 @@ class GRConfig:
         },
     )
     """Maximum Beam decode steps, excluding the SID begin and end tokens."""
-    # None = unset: the runtime picks per-platform defaults (xllm on NPU when
-    # the operator library is present, cascade otherwise and on CUDA).
+    # Unset lets the platform select the Decode implementation for the model.
     npu_decode_execution: NPUDecodeExecution | None = field(
         default=None,
         metadata={

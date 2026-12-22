@@ -44,6 +44,10 @@ from .ops.xllm_beam import (
 )
 
 
+def _text_config(model_config):
+    return getattr(model_config, "hf_text_config", None) or model_config.hf_config
+
+
 def beam_capacity(gr, scheduler) -> tuple[int, int]:
     """Size logical Beam state separately from the physical Decode input rows."""
     budget = scheduler.max_num_batched_tokens
@@ -85,6 +89,11 @@ class AscendBeamExecution:
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
         self.stage_lm_head = bool(options.get("stage_lm_head"))
+        model = getattr(runner, "model", None)
+        self._reorder_gdn = getattr(model, "reorder_gdn_state", None)
+        self._clear_gdn = getattr(model, "clear_gdn_state", None)
+        if (self._reorder_gdn is None) != (self._clear_gdn is None):
+            raise ValueError("GDN state requires both reorder and release hooks")
         self.sid_vocab = None
         # Only SID-only projection is session-independent. Table projections
         # belong to their concrete constraint version.
@@ -93,7 +102,7 @@ class AscendBeamExecution:
             if tokenizer is None:
                 raise ValueError("SID stage vocabulary requires the model tokenizer")
             self.sid_vocab = build_sid_stage_vocab(
-                tokenizer, runner.vllm_config.model_config.hf_config.vocab_size, runner.device
+                tokenizer, _text_config(runner.vllm_config.model_config).vocab_size, runner.device
             )
         if constraint_backend is not None:
             from vllm_gr.constraints.versioned_table import VersionedConstraintTable
@@ -157,20 +166,33 @@ class AscendBeamExecution:
             self.projection = projection
 
     def suffix_memory_bytes(self):
-        """Budget the active suffix plus a second bank during parent reorder."""
+        """Reserve the live Beam histories and their parent-gather destinations."""
         model = self.runner.vllm_config.model_config
-        hf = model.hf_config
+        hf = _text_config(model)
         _, rows = beam_capacity(self.gr_config, self.runner.vllm_config.scheduler_config)
         steps = max(0, self.gr_config.beam_max_decode_steps - 1)
-        return (
-            4
-            * hf.num_hidden_layers
-            * rows
-            * hf.num_key_value_heads
-            * steps
-            * hf.head_dim
-            * torch.empty((), dtype=model.dtype).element_size()
-        )
+        layers = getattr(hf, "layer_types", None) or ()
+        linear = layers.count("linear_attention")
+        full = layers.count("full_attention") if linear else hf.num_hidden_layers
+        gdn_bytes = 0
+        graph = getattr(self.runner, "graph_manager", None)
+        captured_state = linear and getattr(graph, "owns_gdn_state", False)
+        if linear:
+            # The GDN decoder admits one prompt and expands it into Beam rows.
+            rows = min(rows, self.gr_config.beam_max_width)
+            keys = hf.linear_num_key_heads * hf.linear_key_head_dim
+            values = hf.linear_num_value_heads * hf.linear_value_head_dim
+            conv = (hf.linear_conv_kernel_dim - 1) * (2 * keys + values)
+            recurrent = values * hf.linear_key_head_dim
+            # Both histories follow the admitted BF16 model dtype. The exact
+            # graph probe measures its persistent GDN states and KV bank.
+            # Only the out-of-graph suffix reorder scratch remains to budget.
+            if not captured_state:
+                gdn_bytes = linear * (conv + recurrent) * model.dtype.itemsize
+        kv = 2 * full * hf.num_key_value_heads * steps * hf.head_dim
+        if captured_state:
+            return rows * kv * model.dtype.itemsize
+        return 2 * rows * (kv * model.dtype.itemsize + gdn_bytes)
 
     def execute(self, frame):
         from vllm_gr.constraints.versioned_table import VersionedConstraintTable
@@ -195,6 +217,8 @@ class AscendBeamExecution:
                 self.pending = metadata, view, None, False
                 return None
             if metadata.kind is GRStageKind.PREFILL:
+                if self._reorder_gdn is not None and view.batch_size != 1:
+                    raise ValueError("Ascend GDN Beam requires a single request")
                 if metadata.session_init is None:
                     raise ValueError("GR Prefill requires session_init")
                 if isinstance(self.constraint_backend, VersionedConstraintTable):
@@ -363,7 +387,7 @@ class AscendBeamExecution:
         if (
             not metadata.is_last_stage
             and view.output_width == width
-            and not use_xllm
+            and (not use_xllm or self._reorder_gdn is not None)
             and self._suffix_scratch is None
         ):
             self._suffix_scratch = self.suffix.new_scratch()
@@ -475,6 +499,15 @@ class AscendBeamExecution:
         output = GRModelRunnerOutput.logical(view.request_ids)
         if metadata.is_last_stage:
             return self._terminal(metadata, view, output)
+        if self._reorder_gdn is not None:
+            # Prefill expands the single prompt state. Decode must gather both
+            # GDN and 256-wide KV by the same request-local parent, including
+            # repeats. Invalid xLLM slots can carry out-of-range physical IDs.
+            parents = decision.parent_indices.masked_fill(~self.beams.valid_mask, 0)
+            self._reorder_gdn(parents)
+            # Keep the xLLM selection order but use PackedSuffixKV's torch
+            # gather for this geometry, without grouped in-place KV copies.
+            decision = BeamDecision(self.beams, parents)
         if metadata.kind is GRStageKind.DECODE:
             self._reorder_suffix(view, decision, metadata.decode_step)
         return attach_stage_receipt(output, metadata)
@@ -562,6 +595,12 @@ class AscendBeamExecution:
         self._release_after_fence()
 
     def _release_after_fence(self):
+        if self._clear_gdn is not None:
+            graph = getattr(self.runner, "graph_manager", None)
+            if graph is not None and getattr(graph, "owns_gdn_state", False):
+                graph.reset_session()
+            else:
+                self._clear_gdn()
         self._terminal_source = None
         for rid in self.request_ids:
             self.runner.requests.pop(rid, None)
