@@ -15,7 +15,6 @@ import torch
 
 from vllm_gr.models import is_qwen35_moe_text
 
-from .admission import validate_qwen35_state_dtypes
 from .input_batch import (
     BULK_UPLOAD_MIN_ELEMENTS,
     HostVector,
@@ -23,6 +22,7 @@ from .input_batch import (
     prepare_input_batch,
 )
 from .kv_cache import PagedKVCache
+from .qwen35_config import validate_state_dtypes
 from .runtime import is_a2_soc
 
 if TYPE_CHECKING:
@@ -99,7 +99,7 @@ class AscendModelRunner:
                     "Qwen3.5 MoE Beam requires Ascend 950 because CANN CausalConv1d "
                     "does not support Atlas A2"
                 )
-            validate_qwen35_state_dtypes(self.vllm_config)
+            validate_state_dtypes(self.vllm_config)
         elif getattr(config.hf_config, "head_dim", None) == 256:
             raise NotImplementedError("256-wide Ascend attention requires Qwen3.5 MoE text")
         if config.dtype not in (torch.float16, torch.bfloat16):

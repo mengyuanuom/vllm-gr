@@ -137,21 +137,9 @@ class AscendPlatform(Platform):
         compilation = vllm_config.compilation_config
         model = getattr(vllm_config, "model_config", None)
         if is_qwen35_moe_text(model):
-            # GR captures its own ACL graphs. Check explicit overrides before
-            # vLLM normalizes PIECEWISE when torch.compile is disabled.
-            if (
-                not is_runtime_default(compilation.mode)
-                and compilation.mode != CompilationMode.NONE
-            ) or (
-                not is_runtime_default(compilation.cudagraph_mode)
-                and compilation.cudagraph_mode != CUDAGraphMode.NONE
-            ):
-                raise ValueError(
-                    "Qwen3.5 MoE Beam requires compilation mode NONE and cudagraph_mode NONE. "
-                    "Leave compilation_config unset and use GR Prefill and Beam graphs."
-                )
-            compilation.mode = CompilationMode.NONE
-            compilation.cudagraph_mode = CUDAGraphMode.NONE
+            from .qwen35_config import apply_compilation_defaults
+
+            apply_compilation_defaults(compilation)
             return
         eager = getattr(model, "enforce_eager", True)
         if is_runtime_default(compilation.mode):
