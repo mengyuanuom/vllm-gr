@@ -12,7 +12,7 @@ import torch
 
 from vllm_gr.platforms.npu.attention import AscendAttentionMetadata, BeamDecodeMetadata
 from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
-from vllm_gr.platforms.npu.qwen35_graph import Qwen35Graphs
+from vllm_gr.platforms.npu.qwen35.graph import Qwen35Graphs
 from vllm_gr.v1.worker import prefill_graph_common
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
@@ -215,7 +215,7 @@ def test_full_prefill_for_unsupported_tail(monkeypatch: pytest.MonkeyPatch, vari
 
 def test_prefill_capture_failure_restores_decoder(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.platforms.npu.acl_graph import AscendGraphManager, PrefillGraph
-    from vllm_gr.platforms.npu.qwen35_attention import PrefillTailLayer
+    from vllm_gr.platforms.npu.qwen35.attention import PrefillTailLayer
 
     manager = _manager(monkeypatch)
     model = manager.runner.model

@@ -116,7 +116,7 @@ def test_beam_decode_noncontiguous_pages(step: int, monkeypatch: pytest.MonkeyPa
 def test_native_depthwise_history(prefill: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
 
-    from vllm_gr.platforms.npu.qwen35_cann_conv import four_tap as native_conv
+    from vllm_gr.platforms.npu.qwen35.cann_conv import four_tap as native_conv
 
     def causal(x: torch.Tensor, state: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         prompts = torch.cat((state, x.reshape(len(state), -1, x.shape[-1])), dim=1)

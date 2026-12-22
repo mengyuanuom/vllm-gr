@@ -18,9 +18,9 @@ from vllm_gr.platforms.attention import requested_ascend_decode_mode
 from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.interface import GRPlatform
 
-from . import qwen35_config
 from .admission import candidate_capacity, validate_unconstrained_steps
 from .platform import AscendPlatform, require_v2_model_runner
+from .qwen35 import config as qwen35_config
 from .runtime import check_runtime
 
 OPTIONS_KEY = "ascend_gr"

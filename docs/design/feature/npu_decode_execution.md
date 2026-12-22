@@ -179,7 +179,7 @@ separately with `bash tools/ci/run_native_npu_tests.sh merge`.
 | Component | Responsibility |
 | --- | --- |
 | [xllm Decode](../../../vllm_gr/platforms/npu/ops/xattention.py) | Runs fused Decode through XAttention and checks the Beam geometry. |
-| [Qwen3.5 attention](../../../vllm_gr/platforms/npu/qwen35_attention.py) | Runs FIA with a shared prompt and masks each beam's private suffix. |
+| [Qwen3.5 attention](../../../vllm_gr/platforms/npu/qwen35/attention.py) | Runs FIA with a shared prompt and masks each beam's private suffix. |
 | [Ascend Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Executes and samples each stage, selects candidates and reorders suffix KV. |
 | [Suffix KV bank](../../../vllm_gr/platforms/npu/beam_state.py) | Holds Beam state and gathers parent suffix KV. |
 | [Ascend graph manager](../../../vllm_gr/platforms/npu/acl_graph.py) | Captures and replays Prefill and Beam Decode graphs. |

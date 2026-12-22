@@ -17,7 +17,7 @@ def test_native_gemma_norm_with_residual() -> None:
     require_npu()
     from vllm.config import CompilationConfig, set_current_vllm_config
 
-    from vllm_gr.platforms.npu.qwen35 import AscendBeamGemmaNorm
+    from vllm_gr.platforms.npu.qwen35.model import AscendBeamGemmaNorm
 
     width, eps = 2048, 1e-6
     config = SimpleNamespace(compilation_config=CompilationConfig(custom_ops=["none"]))
@@ -46,7 +46,7 @@ def test_native_gemma_norm_with_residual() -> None:
 @pytest.mark.parametrize("prefill", [True, False])  # type: ignore[misc]
 def test_native_causal_conv_and_history(prefill: bool) -> None:
     require_npu()
-    from vllm_gr.platforms.npu.qwen35_cann_conv import four_tap
+    from vllm_gr.platforms.npu.qwen35.cann_conv import four_tap
     from vllm_gr.platforms.npu.runtime import is_a2_soc
 
     if is_a2_soc(torch.npu.get_soc_version()):

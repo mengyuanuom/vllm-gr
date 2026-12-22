@@ -16,7 +16,7 @@ def is_available() -> bool:
 
 
 def full_attention(layer, query, key, value, kv_cache, metadata, scale):
-    from .attention import BeamDecodeMetadata
+    from ..attention import BeamDecodeMetadata
 
     if isinstance(metadata, BeamDecodeMetadata):
         return beam_decode(query, key, value, kv_cache, metadata, layer.layer_name, scale)

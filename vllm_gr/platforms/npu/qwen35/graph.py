@@ -6,10 +6,10 @@ from __future__ import annotations
 
 import torch
 
-from .acl_graph import AscendGraphManager, DecodeGraph, PrefillGraph
-from .attention import BeamDecodeMetadata
-from .beam_state import PackedSuffixKV
-from .qwen35_attention import DECODE_MODE, PrefillTailLayer
+from ..acl_graph import AscendGraphManager, DecodeGraph, PrefillGraph
+from ..attention import BeamDecodeMetadata
+from ..beam_state import PackedSuffixKV
+from .attention import DECODE_MODE, PrefillTailLayer
 
 _PREFILL = -1
 
@@ -87,7 +87,7 @@ class Qwen35Graphs(AscendGraphManager):
         super()._warm_capture(warm)
 
     def _capture(self, entry, metadata):
-        from .qwen35_moe import _BeamSharedExperts
+        from .moe import _BeamSharedExperts
 
         prefill = isinstance(entry, PrefillGraph)
         step = _PREFILL if prefill else metadata.decode_step

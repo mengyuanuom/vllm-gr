@@ -19,8 +19,8 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.registry import register_backend
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from . import qwen35_attention
 from .ops import xattention
+from .qwen35 import attention as qwen35_attention
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig

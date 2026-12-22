@@ -11,7 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm_gr.platforms.npu.qwen35_attention import PrefillTailLayer, full_attention
+from vllm_gr.platforms.npu.qwen35.attention import PrefillTailLayer, full_attention
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 

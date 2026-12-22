@@ -12,7 +12,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm.model_executor.models.qwen3_5 import Qwen3_5MoeForCausalLM
 
-from .qwen35_cann_conv import four_tap
+from .cann_conv import four_tap
 
 
 @GemmaRMSNorm.register_oot
@@ -160,7 +160,7 @@ class AscendQwen35MoeForCausalLM(Qwen3_5MoeForCausalLM):
         ):
             raise NotImplementedError("Unsupported Qwen3.5 GDN or GQA geometry")
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        from .qwen35_moe import configure_beam_moe
+        from .moe import configure_beam_moe
 
         for module in self.modules():
             if isinstance(module, AscendBeamGemmaNorm):

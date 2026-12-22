@@ -22,7 +22,7 @@ from .input_batch import (
     prepare_input_batch,
 )
 from .kv_cache import PagedKVCache
-from .qwen35_config import validate_state_dtypes
+from .qwen35.config import validate_state_dtypes
 from .runtime import is_a2_soc
 
 if TYPE_CHECKING:
@@ -155,7 +155,7 @@ class AscendModelRunner:
                             initialize_model,
                         )
 
-                        from .qwen35 import AscendQwen35MoeForCausalLM
+                        from .qwen35.model import AscendQwen35MoeForCausalLM
 
                         model = initialize_model(
                             self.vllm_config, model_class=AscendQwen35MoeForCausalLM
@@ -250,7 +250,7 @@ class AscendModelRunner:
             from .acl_graph import AscendGraphManager
 
             if is_qwen35_moe_text(model):
-                from .qwen35_graph import Qwen35Graphs
+                from .qwen35.graph import Qwen35Graphs
 
                 self.graph_manager = Qwen35Graphs(self, gr, options)
             else:

@@ -30,7 +30,7 @@ def test_gdn_layout(
     quantized: bool,
     direct: bool,
 ) -> None:
-    from vllm_gr.platforms.npu.qwen35 import AscendGDN
+    from vllm_gr.platforms.npu.qwen35.model import AscendGDN
 
     # Keep the 10K graph geometry while reducing the head and hidden sizes.
     rng = torch.Generator().manual_seed(57)
@@ -158,7 +158,7 @@ def test_gemma_norm_is_opt_in_per_decoder(monkeypatch: pytest.MonkeyPatch) -> No
     from vllm.config import CompilationConfig, set_current_vllm_config
     from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 
-    from vllm_gr.platforms.npu.qwen35 import AscendBeamGemmaNorm
+    from vllm_gr.platforms.npu.qwen35.model import AscendBeamGemmaNorm
 
     config = SimpleNamespace(compilation_config=CompilationConfig(custom_ops=["none"]))
     with set_current_vllm_config(config):

@@ -137,7 +137,7 @@ class AscendPlatform(Platform):
         compilation = vllm_config.compilation_config
         model = getattr(vllm_config, "model_config", None)
         if is_qwen35_moe_text(model):
-            from .qwen35_config import apply_compilation_defaults
+            from .qwen35.config import apply_compilation_defaults
 
             apply_compilation_defaults(compilation)
             return

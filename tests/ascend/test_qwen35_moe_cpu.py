@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 import torch
 
-from vllm_gr.platforms.npu.qwen35_moe import (
+from vllm_gr.platforms.npu.qwen35.moe import (
     SharedExpertsOrder,
     _BeamSharedExperts,
     configure_beam_moe,
