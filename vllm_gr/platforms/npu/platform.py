@@ -189,7 +189,10 @@ class AscendPlatform(Platform):
                 dict.fromkeys([*(compilation.splitting_ops or []), *SPLITTING_OPS])
             )
         if compilation.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE):
-            raise ValueError("Use GR Beam and Prefill graph settings instead of native CUDA graphs")
+            raise ValueError(
+                "Ascend supports only NONE or PIECEWISE for cudagraph_mode. "
+                "Use gr.beam_graph_enabled and gr.prefill_graph_enabled for GR graph capture."
+            )
         if (
             compilation.cudagraph_mode == CUDAGraphMode.PIECEWISE
             and compilation.mode != CompilationMode.VLLM_COMPILE

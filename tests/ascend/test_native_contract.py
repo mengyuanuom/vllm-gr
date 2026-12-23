@@ -354,7 +354,7 @@ def test_platform_config(native: SimpleNamespace) -> None:
     platform.check_and_update_config(native.config)
     assert native.config.parallel_config.worker_cls == "external.Worker"
     native.config.compilation_config.cudagraph_mode = "full"
-    with pytest.raises(ValueError, match="native CUDA graphs"):
+    with pytest.raises(ValueError, match="NONE or PIECEWISE for cudagraph_mode"):
         platform.check_and_update_config(native.config)
 
 
