@@ -136,12 +136,17 @@ class AscendPlatform(Platform):
 
         compilation = vllm_config.compilation_config
         model = getattr(vllm_config, "model_config", None)
-        if is_qwen35_moe_text(model):
-            from .qwen35.config import apply_compilation_defaults
-
-            apply_compilation_defaults(compilation)
-            return
         eager = getattr(model, "enforce_eager", True)
+        if is_qwen35_moe_text(model):
+            # GR owns ACL capture. Reject explicit compilation before changing either field.
+            mode, graph = compilation.mode, compilation.cudagraph_mode
+            if (not is_runtime_default(mode) and mode != CompilationMode.NONE) or (
+                not is_runtime_default(graph) and graph != CUDAGraphMode.NONE
+            ):
+                raise ValueError("Qwen3.5 requires both compilation_config modes to be NONE")
+            compilation.mode = CompilationMode.NONE
+            compilation.cudagraph_mode = CUDAGraphMode.NONE
+            return
         if is_runtime_default(compilation.mode):
             compilation.mode = CompilationMode.NONE if eager else CompilationMode.VLLM_COMPILE
         if is_runtime_default(compilation.cudagraph_mode):

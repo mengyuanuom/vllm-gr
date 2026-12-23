@@ -45,10 +45,8 @@ class AscendGDN(QwenGatedDeltaNetAttention):
     parents: torch.Tensor | None = None
 
     def get_kv_cache_config(self, vllm_config):
-        if not self.beam_enabled:
-            return super().get_kv_cache_config(vllm_config)
-        # This state follows beam parents, never the paged GQA block table.
-        return None
+        # Beam owns the recurrent state, outside the paged GQA cache.
+        return None if self.beam_enabled else super().get_kv_cache_config(vllm_config)
 
     def forward(self, hidden_states):
         if not self.beam_enabled:
@@ -70,17 +68,13 @@ class AscendGDN(QwenGatedDeltaNetAttention):
         )
         if direct:
             self.layout_calls = getattr(self, "layout_calls", 0) + 1
-            # Flat Qwen3.5 checkpoints pack [Q, K, V, Z] along the output
-            # dimension. Split the weight by rows, keeping the loaded
-            # parameter in place. Both GEMM outputs are already contiguous.
+            # Split the flat [Q,K,V,Z] weights by row so both projections are contiguous.
             w_qkv, w_z = self.in_proj_qkvz.weight.split([conv_dim, value_dim], dim=0)
-            mixed = F.linear(x, w_qkv)
-            z = F.linear(x, w_z)
+            mixed, z = F.linear(x, w_qkv), F.linear(x, w_z)
         else:
             packed, _ = self.in_proj_qkvz(x)
             mixed, z = packed.split([conv_dim, value_dim], dim=-1)
-        gate_proj, _ = self.in_proj_ba(x)
-        b, a = gate_proj.chunk(2, dim=-1)
+        b, a = self.in_proj_ba(x)[0].chunk(2, dim=-1)
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias.float())
         beta = b.float().sigmoid().to(x.dtype)
         if prefill:
@@ -91,8 +85,7 @@ class AscendGDN(QwenGatedDeltaNetAttention):
                 raise RuntimeError("GDN decode requires a live prompt state")
             conv, prior = (t.index_select(0, self.parents) for t in self.state)
         weight = self.conv1d.weight.reshape(conv_dim, 4).t().contiguous()
-        # Both new_zeros and index_select allocate independent storage.
-        # Updating this history in place never writes to a parent beam.
+        # Both new_zeros and index_select give this beam a private history.
         y, conv = four_tap(mixed, weight, conv, prefill=prefill, own_history=own_history)
         self.native_conv_calls = getattr(self, "native_conv_calls", 0) + 1
         import torch_npu
@@ -101,8 +94,7 @@ class AscendGDN(QwenGatedDeltaNetAttention):
         d = self.head_k_dim
         gamma = x.new_full((d,), d**-0.5, dtype=torch.float32)
         if direct:
-            # Normalize Q/K separately to write the exact contiguous TND
-            # inputs to ChunkGatedDeltaRule without copying QK a second time.
+            # Separate norms produce contiguous TND inputs without another QK copy.
             q, k, v = y.split([key_dim, key_dim, value_dim], dim=-1)
             q, _ = torch_npu.npu_rms_norm(q.contiguous().view(n, -1, d), gamma, 1e-6 / d)
             k, _ = torch_npu.npu_rms_norm(k.contiguous().view(n, -1, d), gamma, 1e-6 / d)
@@ -111,32 +103,18 @@ class AscendGDN(QwenGatedDeltaNetAttention):
             qk, _ = torch_npu.npu_rms_norm(qk.contiguous().view(n, -1, d), gamma, 1e-6 / d)
             q, k = (t.contiguous() for t in qk.chunk(2, dim=1))
         v = v.contiguous().view(n, -1, d)
+        gates = dict(beta=beta.contiguous(), g=g.contiguous(), scale=d**-0.5)
+        state = prior.contiguous()
         if prefill:
             lengths = torch.full((1,), n, dtype=torch.int32, device=x.device)
             o, state = torch_npu.npu_chunk_gated_delta_rule(
-                q,
-                k,
-                v,
-                beta=beta.contiguous(),
-                g=g.contiguous(),
-                initial_state=prior.contiguous(),
-                actual_seq_lengths=lengths,
-                scale=self.head_k_dim**-0.5,
+                q, k, v, initial_state=state, actual_seq_lengths=lengths, **gates
             )
         else:
-            state = prior.contiguous()
             slots = torch.arange(n, dtype=torch.int32, device=x.device)
             lengths = torch.ones(n, dtype=torch.int32, device=x.device)
             o = torch_npu.npu_recurrent_gated_delta_rule(
-                q,
-                k,
-                v,
-                state,
-                beta=beta.contiguous(),
-                g=g.contiguous(),
-                actual_seq_lengths=lengths,
-                ssm_state_indices=slots,
-                scale=self.head_k_dim**-0.5,
+                q, k, v, state, actual_seq_lengths=lengths, ssm_state_indices=slots, **gates
             )
         self.state = conv, state
         self.parents = None
@@ -179,9 +157,8 @@ class AscendQwen35MoeForCausalLM(Qwen3_5MoeForCausalLM):
             layer.direct_prefill = not vllm_config.model_config.enforce_eager
 
     def load_weights(self, weights):
-        return super().load_weights(
-            (key, value) for key, value in weights if not key.startswith("model.visual.")
-        )
+        text = ((k, v) for k, v in weights if not k.startswith("model.visual."))
+        return super().load_weights(text)
 
     def reorder_gdn_state(self, parent_indices):
         # Gather lazily, one layer at a time, including repeated beam parents.
@@ -191,5 +168,4 @@ class AscendQwen35MoeForCausalLM(Qwen3_5MoeForCausalLM):
 
     def clear_gdn_state(self):
         for layer in self.gdn_layers:
-            layer.parents = None
-            layer.state = None
+            layer.parents = layer.state = None

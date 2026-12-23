@@ -3,21 +3,11 @@
 """Qwen3.5 BF16 causal convolution with native CANN operators."""
 
 import torch
+from torch import Tensor
 
 
-def four_tap(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    past: torch.Tensor,
-    *,
-    prefill: bool,
-    own_history: bool = False,
-):
-    """Run SiLU depthwise convolution with a cold prompt or one token per beam.
-
-    The default keeps the input history unchanged. Set own_history only
-    when the caller transfers ownership of a fresh, private history.
-    """
+def four_tap(x: Tensor, weight: Tensor, past: Tensor, *, prefill: bool, own_history: bool = False):
+    """Four-tap causal SiLU convolution. Only private histories may be updated in place."""
     from cann_ops_transformer.ops import causal_conv1d_fn, causal_conv1d_update
 
     if x.ndim != 2 or past.ndim != 3:
@@ -33,30 +23,17 @@ def four_tap(
 
     kernel = weight.to(dtype=x.dtype).contiguous()
     state = past.contiguous() if own_history else past.clone(memory_format=torch.contiguous_format)
+    options = dict(activation="silu", null_block_id=-1)
     if not prefill:
         if rows != batch:
             raise ValueError("Decode requires one token per beam")
         # The update operator accepts 2D inputs only for speculative decoding.
-        y = causal_conv1d_update(
-            x.contiguous().view(batch, 1, channels),
-            state,
-            kernel,
-            activation="silu",
-            max_query_len=1,
-            null_block_id=-1,
-        )
+        token = x.contiguous().view(batch, 1, channels)
+        y = causal_conv1d_update(token, state, kernel, max_query_len=1, **options)
     else:
         if batch != 1:
             raise ValueError("Qwen3.5 Beam prefill requires one complete prompt")
         # Device-side creation avoids a host-to-device copy during ACL capture.
         starts = torch.arange(2, device=x.device, dtype=torch.int32) * rows
-        y = causal_conv1d_fn(
-            x.contiguous(),
-            kernel,
-            None,
-            state,
-            starts,
-            activation="silu",
-            null_block_id=-1,
-        )
+        y = causal_conv1d_fn(x.contiguous(), kernel, None, state, starts, **options)
     return y.reshape_as(x), state

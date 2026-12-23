@@ -56,18 +56,14 @@ def is_qwen35_moe_text(model: Any) -> bool:
     """Recognize the Qwen3.5 MoE wrapper with all media inputs disabled."""
     hf = getattr(model, "hf_config", None)
     text = getattr(model, "hf_text_config", hf)
-    if (
-        getattr(hf, "model_type", None) != "qwen3_5_moe"
-        or getattr(text, "model_type", None) != "qwen3_5_moe_text"
-        or getattr(model, "is_encoder_decoder", False)
-    ):
-        return False
     mm = getattr(model, "multimodal_config", None)
-    if mm is None:
-        return False
-    # vLLM retains the wrapper flag even when all media inputs are disabled.
+    # vLLM retains the wrapper flag even when media inputs are disabled.
     return (
-        not mm.mm_encoder_only
+        getattr(hf, "model_type", None) == "qwen3_5_moe"
+        and getattr(text, "model_type", None) == "qwen3_5_moe_text"
+        and not getattr(model, "is_encoder_decoder", False)
+        and mm is not None
+        and not mm.mm_encoder_only
         and not mm.enable_mm_embeds
         and all(mm.get_limit_per_prompt(kind) == 0 for kind in ("image", "video"))
     )

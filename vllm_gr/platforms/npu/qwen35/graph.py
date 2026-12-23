@@ -23,29 +23,20 @@ class Qwen35Graphs(AscendGraphManager):
         super().__init__(runner, gr, options)
         model = runner.get_model()
         self.layers = model.gdn_layers
-        if (
-            len(self.buckets) != 1
-            or len(self.decode_shapes) != 1
-            or self.decode_shapes[0][0] != 1
-            or self.steps != 2
-            or self.bsnd_specs
-            or not self.layers
-        ):
-            raise ValueError(
-                "Qwen3.5 requires one exact TND bucket, batch 1, a fixed Beam width "
-                "and two Decode stages"
-            )
+        if len(self.buckets) != 1 or self.bsnd_specs:
+            raise ValueError("Qwen3.5 requires one exact TND bucket")
+        if len(self.decode_shapes) != 1 or self.decode_shapes[0][0] != 1:
+            raise ValueError("Qwen3.5 requires batch 1 and a fixed Beam width")
+        if self.steps != 2 or not self.layers:
+            raise ValueError("Qwen3.5 requires GDN layers and two Decode stages")
         self.prompt_len = self.buckets[0]
         self.width = self.decode_shapes[0][1]
         config = runner.vllm_config
-        if (
-            config.parallel_config.tensor_parallel_size != 1
-            or config.parallel_config.pipeline_parallel_size != 1
-            or config.quant_config is not None
-        ):
+        pc = config.parallel_config
+        ranks = (pc.tensor_parallel_size, pc.pipeline_parallel_size)
+        if ranks != (1, 1) or config.quant_config is not None:
             raise ValueError("Qwen3.5 graphs require unquantized single-rank execution")
-        # The final query tile uses the same length as one KV page. Short
-        # prompts already fit in one tile and keep the ordinary decoder.
+        # One page covers the final query tile. Short prompts keep the original layer.
         page = config.cache_config.block_size
         use_tail = self.prompt_len > page and PrefillTailLayer.supports(model.model.layers[-1])
         self.prefill_tail = page if use_tail else 0
@@ -109,22 +100,19 @@ class Qwen35Graphs(AscendGraphManager):
             }
 
         before = counts()
-        # Only the last Prefill layer is specialized. All Decode stages
-        # and non-graph execution retain the checkpoint's original module.
-        if prefill and self.prefill_tail:
+        tail = self.prefill_tail if prefill else 0
+        if tail:
             layers = model.model.layers
             last = layers[-1]
-            tail = PrefillTailLayer(last, self.prefill_tail)
             metadata.tail_layer = last.self_attn.attn.layer_name
-            layers[-1] = tail
-            try:
-                super()._capture(entry, metadata)
-            finally:
-                layers[-1] = last
-            if entry.output.size(0) != self.prefill_tail:
-                raise RuntimeError("Qwen3.5 tail capture produced an unexpected shape")
-        else:
+            layers[-1] = PrefillTailLayer(last, tail)
+        try:
             super()._capture(entry, metadata)
+        finally:
+            if tail:
+                layers[-1] = last
+        if tail and entry.output.size(0) != tail:
+            raise RuntimeError("Qwen3.5 tail capture produced an unexpected shape")
 
         # Counters include warmup and recording. Replay counts are separate.
         stage = "prefill" if prefill else f"decode{step}"
@@ -154,16 +142,11 @@ class Qwen35Graphs(AscendGraphManager):
             lengths = torch.full((1,), self.prompt_len, dtype=torch.int32, device=self.device)
             meta = BeamDecodeMetadata(prompt.block_table.clone(), lengths, bank.caches, step)
             meta.fixed_prefix = self.prompt_len
-            entry = DecodeGraph(
-                torch.zeros(self.width, dtype=torch.long, device=self.device),
-                torch.full(
-                    (self.width,), self.prompt_len + step, dtype=torch.long, device=self.device
-                ),
-                meta,
-                bank,
-            )
-            self.decode[(1, self.width, step)] = entry
-            self._parents[step] = torch.zeros(self.width, dtype=torch.long, device=self.device)
+            ids = torch.zeros(self.width, dtype=torch.long, device=self.device)
+            positions = torch.full_like(ids, self.prompt_len + step)
+            entry = DecodeGraph(ids, positions, meta, bank)
+            self.decode[1, self.width, step] = entry
+            self._parents[step] = torch.zeros_like(ids)
             self._capture(entry, meta)
         self.reset_session()
         bank.reset()
@@ -195,22 +178,21 @@ class Qwen35Graphs(AscendGraphManager):
                 raise RuntimeError("Unexpected decode geometry or missing parents")
             self._parents[step].copy_(parents)
             table = entry.metadata.block_table
-            table[:, : metadata.block_table.shape[1]].copy_(metadata.block_table)
             entry.metadata.prefix_lens.copy_(metadata.prefix_lens)
         else:
             if metadata.seq_lens != (self.prompt_len,) or ids.numel() != self.prompt_len:
                 raise RuntimeError(f"Fixed graph requires exactly {self.prompt_len} tokens")
             entry = self.prefill[("TND", self.prompt_len, 0)]
             entry.slots.copy_(metadata.slot_mapping)
-            entry.block_table[:, : metadata.block_table.shape[1]].copy_(metadata.block_table)
+            table = entry.block_table
+        table[:, : metadata.block_table.shape[1]].copy_(metadata.block_table)
         entry.ids.copy_(ids)
         entry.positions.copy_(positions)
         entry.graph.replay()
+        self.replays["decode" if decode else "TND"] += 1
         if decode:
-            self.replays["decode"] += 1
             self.per_step[step] += 1
         else:
-            self.replays["TND"] += 1
             self.last_prefill_replay = ("TND", self.prompt_len)
         self.expect = _PREFILL if step == self.steps - 1 else step + 1
         for layer, state in zip(self.layers, self._states[step], strict=True):

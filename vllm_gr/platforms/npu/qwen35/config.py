@@ -14,25 +14,7 @@ from vllm_gr.platforms.attention import requested_ascend_decode_mode
 from vllm_gr.platforms.errors import GRDeviceRequestError
 
 if TYPE_CHECKING:
-    from vllm.config import CompilationConfig, VllmConfig
-
-
-def apply_compilation_defaults(compilation: CompilationConfig) -> None:
-    from vllm.config import CompilationMode, CUDAGraphMode
-    from vllm.config.utils import is_runtime_default
-
-    # GR captures its own ACL graphs. Check explicit overrides before
-    # vLLM normalizes PIECEWISE when torch.compile is disabled.
-    if (not is_runtime_default(compilation.mode) and compilation.mode != CompilationMode.NONE) or (
-        not is_runtime_default(compilation.cudagraph_mode)
-        and compilation.cudagraph_mode != CUDAGraphMode.NONE
-    ):
-        raise ValueError(
-            "Qwen3.5 MoE Beam requires compilation mode NONE and cudagraph_mode NONE. "
-            "Leave compilation_config unset and use GR Prefill and Beam graphs."
-        )
-    compilation.mode = CompilationMode.NONE
-    compilation.cudagraph_mode = CUDAGraphMode.NONE
+    from vllm.config import VllmConfig
 
 
 def validate_state_dtypes(config: VllmConfig) -> None:
@@ -70,31 +52,26 @@ def validate_deployment(config, gr: GRConfig) -> None:
     """Admit one complete prompt and the exact graph plan used by the hybrid decoder."""
     if requested_ascend_decode_mode(gr) is not None:
         raise ValueError("Qwen3.5 uses CANN FIA for Decode. Leave gr.npu_decode_execution unset")
-    deployment = gr.deployment
-    if 1 not in deployment.beam_batch_sizes:
+    plan = gr.deployment
+    if 1 not in plan.beam_batch_sizes:
         raise ValueError("Qwen3.5 MoE Beam requires 1 in gr.beam_batch_sizes")
     if gr.user_kv.enabled:
         raise ValueError("Qwen3.5 MoE Beam does not support gr.user_kv")
     if config.model_config.enforce_eager:
         return
-    if not (gr.beam_graph_active and deployment.prefill_graph_enabled):
+    if not (gr.beam_graph_active and plan.prefill_graph_enabled):
         raise ValueError("Qwen3.5 requires both Prefill and Beam graphs or enforce_eager=True")
-    if deployment.beam_batch_sizes != (1,):
+    if plan.beam_batch_sizes != (1,):
         raise ValueError("Qwen3.5 graphs require gr.beam_batch_sizes=[1]")
-    buckets = deployment.prefill_token_buckets
-    if (
-        not buckets
-        or len(buckets) != 1
-        or deployment.prefill_kv_bound is not None
-        or deployment.npu_bsnd_capture_specs
-    ):
+    buckets = plan.prefill_token_buckets or ()
+    if len(buckets) != 1 or plan.prefill_kv_bound is not None or plan.npu_bsnd_capture_specs:
         raise ValueError("Qwen3.5 graphs require one exact TND gr.prefill_token_buckets entry")
     steps = gr.beam_max_decode_steps
     if steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS:
         raise ValueError("Qwen3.5 graphs require three generation stages")
     width = gr.beam_max_width
     assert width is not None
-    if (deployment.beam_width is not None and deployment.beam_width != (width,) * steps) or any(
+    if (plan.beam_width is not None and plan.beam_width != (width,) * steps) or any(
         w != width for w in gr.beam_graph_widths or ()
     ):
         raise ValueError("Qwen3.5 graphs require a single fixed Beam width across all stages")
@@ -109,22 +86,18 @@ def validate_request(config, gr: GRConfig, request) -> None:
         raise GRDeviceRequestError("Qwen3.5 MoE Beam supports one prompt per request")
     if config.model_config.enforce_eager:
         return
-    # The Beam frontend has already appended any SID begin token and removed
-    # the boundary tokens from max_tokens before building the request.
+    # The frontend has already appended any SID begin token.
     buckets = gr.deployment.prefill_token_buckets
     assert buckets and len(buckets) == 1
     tokens = request.items[0].request.prompt_token_ids
     if tokens is None or len(tokens) != buckets[0]:
-        raise GRDeviceRequestError(
-            f"Qwen3.5 graph requires exactly {buckets[0]} prompt tokens including any SID begin token"
-        )
+        raise GRDeviceRequestError(f"Qwen3.5 graph requires exactly {buckets[0]} prompt tokens")
     params = request.beam_params
     if params.max_tokens != gr.beam_max_decode_steps:
         raise GRDeviceRequestError("Qwen3.5 graph requires three generation stages")
-    if params.beam_width != gr.beam_max_width or (
-        params.dynamic_beam_widths is not None
-        and params.dynamic_beam_widths != (gr.beam_max_width,) * gr.beam_max_decode_steps
-    ):
+    width = gr.beam_max_width
+    fixed = (width,) * gr.beam_max_decode_steps
+    if params.beam_width != width or params.dynamic_beam_widths not in (None, fixed):
         raise GRDeviceRequestError(
-            f"Qwen3.5 graph requires fixed Beam width {gr.beam_max_width} at every stage"
+            f"Qwen3.5 graph requires fixed Beam width {width} at every stage"
         )

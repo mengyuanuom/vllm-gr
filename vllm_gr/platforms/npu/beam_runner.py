@@ -174,25 +174,20 @@ class AscendBeamExecution:
         layers = getattr(hf, "layer_types", None) or ()
         linear = layers.count("linear_attention")
         full = layers.count("full_attention") if linear else hf.num_hidden_layers
-        gdn_bytes = 0
-        graph = getattr(self.runner, "graph_manager", None)
-        captured_state = linear and getattr(graph, "owns_gdn_state", False)
-        if linear:
-            # The GDN decoder admits one prompt and expands it into Beam rows.
-            rows = min(rows, self.gr_config.beam_max_width)
-            keys = hf.linear_num_key_heads * hf.linear_key_head_dim
-            values = hf.linear_num_value_heads * hf.linear_value_head_dim
-            conv = (hf.linear_conv_kernel_dim - 1) * (2 * keys + values)
-            recurrent = values * hf.linear_key_head_dim
-            # Both histories follow the admitted BF16 model dtype. The exact
-            # graph probe measures its persistent GDN states and KV bank.
-            # Only the out-of-graph suffix reorder scratch remains to budget.
-            if not captured_state:
-                gdn_bytes = linear * (conv + recurrent) * model.dtype.itemsize
         kv = 2 * full * hf.num_key_value_heads * steps * hf.head_dim
-        if captured_state:
+        if not linear:
+            return 2 * rows * kv * model.dtype.itemsize
+
+        rows = min(rows, self.gr_config.beam_max_width)
+        graph = getattr(self.runner, "graph_manager", None)
+        if getattr(graph, "owns_gdn_state", False):
+            # Graph allocation already includes live GDN and KV. Only reorder scratch remains.
             return rows * kv * model.dtype.itemsize
-        return 2 * rows * (kv * model.dtype.itemsize + gdn_bytes)
+        keys = hf.linear_num_key_heads * hf.linear_key_head_dim
+        values = hf.linear_num_value_heads * hf.linear_value_head_dim
+        conv = (hf.linear_conv_kernel_dim - 1) * (2 * keys + values)
+        recurrent = values * hf.linear_key_head_dim
+        return 2 * rows * (kv + linear * (conv + recurrent)) * model.dtype.itemsize
 
     def execute(self, frame):
         from vllm_gr.constraints.versioned_table import VersionedConstraintTable
@@ -500,13 +495,10 @@ class AscendBeamExecution:
         if metadata.is_last_stage:
             return self._terminal(metadata, view, output)
         if self._reorder_gdn is not None:
-            # Prefill expands the single prompt state. Decode must gather both
-            # GDN and 256-wide KV by the same request-local parent, including
-            # repeats. Invalid xLLM slots can carry out-of-range physical IDs.
+            # Use the same safe parent rows for GDN and KV, including invalid xLLM slots.
             parents = decision.parent_indices.masked_fill(~self.beams.valid_mask, 0)
             self._reorder_gdn(parents)
-            # Keep the xLLM selection order but use PackedSuffixKV's torch
-            # gather for this geometry, without grouped in-place KV copies.
+            # Omit grouped in-place copies for 256-wide KV.
             decision = BeamDecision(self.beams, parents)
         if metadata.kind is GRStageKind.DECODE:
             self._reorder_suffix(view, decision, metadata.decode_step)

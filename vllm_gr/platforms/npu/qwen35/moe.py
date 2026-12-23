@@ -62,9 +62,7 @@ def configure_beam_moe(model: torch.nn.Module, vllm_config: VllmConfig) -> None:
     if (
         vllm_config.model_config.enforce_eager
         or vllm_config.quant_config is not None
-        or pc.tensor_parallel_size != 1
-        or pc.pipeline_parallel_size != 1
-        or pc.data_parallel_size != 1
+        or (pc.tensor_parallel_size, pc.pipeline_parallel_size, pc.data_parallel_size) != (1, 1, 1)
         or pc.enable_expert_parallel
         or envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM
     ):
