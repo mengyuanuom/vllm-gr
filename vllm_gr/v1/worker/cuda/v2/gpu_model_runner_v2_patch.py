@@ -231,12 +231,21 @@ def make_patched_capture_model_v2(_orig_capture_model: Any) -> Any:
         # The Engine admits only beam_search for V2 Beam engines. The
         # execution layer checks whether Beam is enabled, not its protocol.
         if _get_gr_config(self).beam_max_width is not None:
+            from vllm_gr.v1.attention.backends.beam_prefix_calibrate import (
+                ensure_prefix_calibration,
+            )
             from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
                 GRPrefillCudaGraphManager,
                 install_prefill_graph_manager_v2,
             )
 
             install_prefill_graph_manager_v2(self)
+            # Destroy temporary calibration graphs before Prefill captures a
+            # cuBLAS workspace on a stream they may reuse. Decode startup
+            # consumes the same worker-local result, even without profiling.
+            if v2_resources.startup_decode_batches(self):
+                with torch.inference_mode():
+                    ensure_prefix_calibration(self)
             manager = self.cudagraph_manager
             if profile_only and isinstance(manager, GRPrefillCudaGraphManager):
                 # GR's token/request grid has nonuniform per-graph costs.

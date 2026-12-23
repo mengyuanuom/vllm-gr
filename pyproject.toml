@@ -156,6 +156,8 @@ CANN = "CANN"
 arange_np = "arange_np"
 cann = "cann"
 fx_arange = "fx_arange"
+# BuildKit SolveStatus JSON field emitted by buildx --progress=rawjson.
+vertexes = "vertexes"
 # Upstream Gated DeltaNet projection name.
 in_proj_ba = "in_proj_ba"
 

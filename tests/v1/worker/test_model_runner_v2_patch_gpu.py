@@ -79,6 +79,7 @@ def test_cuda_runner_default_ignores_retired_environment(
 def test_capture_order_and_failure_propagation(
     monkeypatch: pytest.MonkeyPatch, beam_enabled: bool, failure: str | None
 ) -> None:
+    from vllm_gr.v1.attention.backends import beam_prefix_calibrate
     from vllm_gr.v1.worker.cuda.v2 import gpu_prefill_graph_runner_v2 as prefill
 
     worker = SimpleNamespace(
@@ -87,12 +88,14 @@ def test_capture_order_and_failure_propagation(
     )
     events = Mock()
     events.native.return_value = 17
+    monkeypatch.setattr(resources, "startup_decode_batches", lambda _: (1,))
+    monkeypatch.setattr(beam_prefix_calibrate, "ensure_prefix_calibration", events.calibrate)
     monkeypatch.setattr(prefill, "install_prefill_graph_manager_v2", events.plan)
     monkeypatch.setattr(v2.torch.accelerator, "get_memory_info", lambda: (4096, 8192))
     monkeypatch.setattr(_gc_runtime, "freeze_gc_after_graph_capture", events.freeze)
     expected = [call.native(worker)]
     if beam_enabled:
-        expected.insert(0, call.plan(worker))
+        expected = [call.plan(worker), call.calibrate(worker), *expected]
         expected.append(call.decode(worker, True, profile_only=False))
 
     def native(runner: Any) -> int:
@@ -192,6 +195,7 @@ def test_profile_capture_includes_decode_without_freezing(
 ) -> None:
     from vllm_gr.v1.worker.cuda.v2 import gpu_prefill_graph_runner_v2 as prefill
 
+    monkeypatch.setattr(resources, "startup_decode_batches", lambda _: ())
     manager = (
         prefill.GRPrefillCudaGraphManager.__new__(prefill.GRPrefillCudaGraphManager)
         if gr_plan
@@ -204,6 +208,7 @@ def test_profile_capture_includes_decode_without_freezing(
         vllm_config=worker_config(GRConfig(beam_max_width=128)),
         cudagraph_manager=manager,
     )
+
     native = Mock(return_value=4096)
     setattr(native, v2._WORKER_V2_GRAPH_PATCH_MARKER, False)
     install = Mock()
@@ -239,6 +244,7 @@ def test_profile_decode_failure_propagates(monkeypatch: pytest.MonkeyPatch) -> N
         cudagraph_manager=object(),
     )
     error = RuntimeError("Decode capture failed")
+    monkeypatch.setattr(resources, "startup_decode_batches", lambda _: ())
     native = Mock(return_value=4096)
     setattr(native, v2._WORKER_V2_GRAPH_PATCH_MARKER, False)
     install, freeze = Mock(), Mock()

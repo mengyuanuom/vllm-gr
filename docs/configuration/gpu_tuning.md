@@ -435,6 +435,28 @@ See [CUDA Prefill graph configuration](../design/feature/cuda_prefill_graph.md#c
 and [ModelRunner V2](../design/module/model_runner_v2.md) for shape eligibility.
 Change capture geometry and caching one at a time.
 
+### Reduce CUDA Graph memory pressure
+
+If a large Prefill FULL grid leaves too little room for KV blocks, try
+[PyTorch expandable segments](https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-alloc-conf)
+with the native CUDA allocator. Set the option before launching the process.
+For example, with no existing allocator configuration:
+
+```bash
+PYTORCH_ALLOC_CONF=expandable_segments:True \
+  vllm serve /path/to/model --gr --config gpu-tuning.yaml
+```
+
+If you already set `PYTORCH_ALLOC_CONF` or `PYTORCH_CUDA_ALLOC_CONF`, edit
+that configuration in place and preserve the other options. This process-wide
+setting lets allocations on the same stream grow into adjacent space in a
+graph pool. It is independent of vLLM's extensible KV cache.
+
+Compare fresh processes with the same capture grid, memory budget and traffic.
+Check graph memory after capture, final KV token capacity, replay counts,
+latency and throughput. Savings depend on the shapes and streams used.
+Validate CUDA tensor sharing separately if your workers use IPC.
+
 ## Attention settings
 
 ### Prefill and short suffix
