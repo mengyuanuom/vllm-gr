@@ -181,7 +181,7 @@ function lock_gpu() {
     local gpu_id=$1
     local lock_pid=0
     if [ -z "$gpu_id" ]; then
-        echo "Invalid GPU ID: argument is empty" >&2
+        echo "Invalid device ID: argument is empty" >&2
         return 1
     fi
     local ready_file

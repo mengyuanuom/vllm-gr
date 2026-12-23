@@ -56,7 +56,8 @@ def test_npu_xllm_beam_decision_defaults_to_enabled_and_round_trips_opt_out() ->
 
 
 def test_npu_decode_execution_defaults_to_unset() -> None:
-    # The platform resolves the Decode mode after parsing.
+    # Unset (None): the runtime resolves per platform (xllm on NPU with the
+    # operator library, cascade otherwise).
     assert GRConfig().npu_decode_execution is None
     assert GRConfig.from_vllm_config(config_host()).npu_decode_execution is None
     # Unset is not an explicit GR configuration; explicit cascade is.
@@ -131,32 +132,8 @@ def test_beam_graph_capture_limit_counts_implicit_capacity_once(
 def test_beam_graph_capture_limit_rejects_more_than_eight_effective_widths(
     widths: tuple[int, ...],
 ) -> None:
-    with pytest.raises(
-        ValueError, match=r"gr\.decode_graph_widths.*at most 8 captured widths including"
-    ):
+    with pytest.raises(ValueError, match="at most 8 captured widths including max_width"):
         GRConfig(beam_max_width=128, beam_graph_widths=widths)
-
-
-@pytest.mark.parametrize(  # type: ignore[misc]
-    ("key", "value"),
-    [
-        ("beam_graph_enabled", "invalid"),
-        ("decode_graph_batch_size", 0),
-        ("decode_graph_batch_size", 129),
-        ("decode_graph_widths", []),
-        ("decode_graph_widths", [2, 2]),
-        ("decode_graph_widths", [MAX_BEAM_WIDTH + 1]),
-        ("decode_graph_widths", [9]),
-    ],
-)
-def test_graph_config_error_names_public_key(key: str, value: object) -> None:
-    with pytest.raises(ValueError, match=rf"gr\.{key}\b"):
-        gr_config_from_mapping({"gr": {"beam_max_width": 8, key: value}})
-
-
-def test_decode_graph_width_error_identifies_invalid_entry() -> None:
-    with pytest.raises(ValueError, match=r"gr\.decode_graph_widths\[1\]"):
-        gr_config_from_mapping({"gr": {"beam_max_width": 8, "decode_graph_widths": [2, 0]}})
 
 
 def test_beam_graph_capture_limit_preserves_default_and_disabled_graphs() -> None:

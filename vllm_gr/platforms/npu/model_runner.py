@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Native Ascend ModelRunner V2 for eager execution and ACL Graph replay."""
+"""Owned eager NPU ModelRunner V2 using native vLLM model and scheduler contracts."""
 
 from __future__ import annotations
 

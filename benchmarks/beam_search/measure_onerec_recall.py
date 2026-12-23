@@ -377,7 +377,7 @@ def parse_args():
     )
     args = parser.parse_args()
     if args.device == "npu" and args.prefill_token_buckets is not None:
-        parser.error("CUDA Prefill capture buckets do not apply to Ascend Decode")
+        parser.error("--prefill-token-buckets is not supported with --device npu")
     if args.task_types is not None and len(set(args.task_types)) != len(args.task_types):
         parser.error("--task-types must not contain duplicates")
     if args.num_prompts is not None and args.num_prompts <= 0:
@@ -394,7 +394,7 @@ def parse_args():
     if args.max_model_len <= 5 or (
         args.gpu_memory_utilization is not None and not 0 < args.gpu_memory_utilization < 1
     ):
-        parser.error("invalid model length or GPU memory utilization")
+        parser.error("invalid model length or device memory utilization")
     for path in (args.model, args.dataset_path, args.catalog_path):
         if not path.exists():
             parser.error(f"missing path: {path}")

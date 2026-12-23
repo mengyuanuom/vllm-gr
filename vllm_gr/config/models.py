@@ -359,11 +359,19 @@ class GRConfig:
         },
     )
     """Optional attention backend override."""
-    # Each backend plans its own Beam Decode graphs. Native Ascend can
-    # capture multiple batch sizes and widths within the Beam pool capacity.
+    # Beam-decode FULL CUDA graph (startup dummy capture, runtime replay-only).
+    # beam_max_width is the single upper bound on beam width: it sizes the
+    # worker's persistent beam KV pool AND the captured CUDA graph shape
+    # (num_tokens = width). None means beam decode is disabled — no pool
+    # allocated, no graph captured. When beam_graph_enabled is True and
+    # beam_max_width is set, a FULL graph is captured at startup; requests
+    # with beam_width <= beam_max_width are served (graph replay for the
+    # exact-width case, eager otherwise).
     #
-    # Beam width counts retained rows. Candidate width limits how many
-    # candidates each parent contributes (see resolve_candidate_width).
+    # beam_max_width is the ROW count only. The per-row candidate count K is
+    # ``gr.candidate_width`` and is independent of it: K follows
+    # beam_max_width when unset, and a beam wider than MAX_CANDIDATE_WIDTH must
+    # state K explicitly (see resolve_candidate_width).
     beam_graph_enabled: bool = field(
         default=True,
         metadata={
@@ -393,7 +401,8 @@ class GRConfig:
         },
     )
     """Maximum Beam decode steps, excluding the SID begin and end tokens."""
-    # Native Ascend V2 requires xLLM XAttention and rejects cascade.
+    # None = unset: the runtime picks per-platform defaults (xllm on NPU when
+    # the operator library is present, cascade otherwise and on CUDA).
     npu_decode_execution: NPUDecodeExecution | None = field(
         default=None,
         metadata={
@@ -415,8 +424,11 @@ class GRConfig:
     )
     """Enable xLLM's fixed-width Beam decision and grouped suffix KV reorder."""
 
-    # The driver applies the platform default for configured Beam workloads
-    # only when the user leaves worker_decision unset.
+    # None = unset (the Driver applies platform defaults).  True moves the beam
+    # decision (beam_search_group / beam_search_rec_final_select +
+    # select_unshared_kv) into the V1 stage runner, which owns the result.
+    # CUDA beam deployments default to True; NPU requires xllm execution.
+    # Explicit False is preserved; it does not enable a legacy frontend path.
     beam_worker_decision: bool | None = field(
         default=None,
         metadata={
@@ -542,18 +554,14 @@ class GRConfig:
         if self.beam_graph_widths is not None and (
             self.beam_max_width is None or max(self.beam_graph_widths) > self.beam_max_width
         ):
-            raise ValueError(
-                "gr.decode_graph_widths requires a maximum Beam width of at least "
-                f"{max(self.beam_graph_widths)}"
-            )
+            raise ValueError("beam.graph_widths requires max_width >= every captured width")
         if self.beam_graph_active:
             capture_widths = set(self.beam_graph_widths or ()) | {self.beam_max_width}
             if len(capture_widths) > MAX_NPU_BEAM_GRAPH_WIDTHS:
                 raise ValueError(
-                    "gr.decode_graph_widths allows at most "
-                    f"{MAX_NPU_BEAM_GRAPH_WIDTHS} captured widths including the maximum "
-                    f"Beam width, got {len(capture_widths)}. Use fewer widths or set "
-                    "gr.beam_graph_enabled=false."
+                    "beam.graph_widths allows at most "
+                    f"{MAX_NPU_BEAM_GRAPH_WIDTHS} captured widths including max_width, "
+                    f"got {len(capture_widths)}; use fewer widths or disable beam graphs"
                 )
         constraint = self.constraint
         unconstrained = constraint is not None and constraint.mode is ConstraintMode.NONE
