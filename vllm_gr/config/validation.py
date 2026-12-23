@@ -248,15 +248,15 @@ def validate_beam_graph_enabled(value: object) -> bool:
             return True
         if lowered in ("false", "0", "no", "off"):
             return False
-    raise ValueError("vllm-gr beam_graph_enabled must be a boolean")
+    raise ValueError("gr.beam_graph_enabled must be a boolean")
 
 
 def validate_beam_graph_batch_size(value: object) -> int:
     """Validate the NPU Decode graph setting independently of Beam request admission."""
 
-    batch_size = _validate_positive_int(value, "beam_graph_batch_size")
+    batch_size = _validate_positive_int(value, "gr.decode_graph_batch_size")
     if batch_size > 128:
-        raise ValueError(f"vllm-gr beam_graph_batch_size must be <= 128, got {batch_size}")
+        raise ValueError(f"gr.decode_graph_batch_size must be <= 128, got {batch_size}")
     return batch_size
 
 
@@ -282,17 +282,20 @@ def validate_beam_graph_widths(value: object) -> tuple[int, ...] | None:
     if value is None:
         return None
     if not isinstance(value, (list, tuple)) or not value:
-        raise ValueError("beam.graph_widths must be a nonempty list of integers or null")
-    widths = tuple(validate_beam_width(width) for width in value)
+        raise ValueError("gr.decode_graph_widths must be a nonempty list of integers or null")
+    widths = tuple(
+        validate_beam_width(width, name=f"gr.decode_graph_widths[{i}]")
+        for i, width in enumerate(value)
+    )
     if len(set(widths)) != len(widths):
-        raise ValueError("beam.graph_widths must not contain duplicates")
+        raise ValueError("gr.decode_graph_widths must not contain duplicates")
     return tuple(sorted(widths))
 
 
-def validate_beam_width(value: object) -> int:
-    width = _validate_positive_int(value, "beam_width")
+def validate_beam_width(value: object, *, name: str = "beam_width") -> int:
+    width = _validate_positive_int(value, name)
     if width > MAX_BEAM_WIDTH:
-        raise ValueError(f"vllm-gr beam_width must be <= {MAX_BEAM_WIDTH}, got {width}")
+        raise ValueError(f"vllm-gr {name} must be <= {MAX_BEAM_WIDTH}, got {width}")
     return width
 
 

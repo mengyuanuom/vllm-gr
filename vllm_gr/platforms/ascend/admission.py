@@ -46,10 +46,7 @@ def validate_npu_device_config(
         and parent_widths is not None
         and parent_widths != gr_config.deployment.beam_width
     ):
-        raise ValueError(
-            "For unconstrained Beam search, the external vllm-ascend provider requires "
-            "candidate_width to match beam_width at each step"
-        )
+        raise ValueError("independent per-step candidate_width schedules require CUDA")
     if unconstrained:
         validate_unconstrained_steps(gr_config, request.beam_params.max_tokens if request else 0)
         # Public matching schedules describe K == W at each stage. Their
