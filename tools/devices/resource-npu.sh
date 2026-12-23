@@ -210,7 +210,6 @@ function lock_npu() {
     nohup sleep infinity > /dev/null 2>&1 &
     pid=$!
     sleep 0.25
-    echo "After sleep started" >&2
     echo $pid
 }
 

@@ -369,7 +369,10 @@ def parse_args():
         "--gpu-memory-utilization",
         type=float,
         default=None,
-        help="Fraction of total VRAM; default auto: cap at 0.3 and reserve free-memory headroom",
+        help=(
+            "Fraction of total device memory. Defaults to 0.5 on NPU. "
+            "CUDA automatically reserves free-memory headroom and caps the default at 0.3."
+        ),
     )
     parser.add_argument("--result-dir", type=Path, required=True)
     parser.add_argument(
@@ -550,8 +553,8 @@ def main():
         "dtype": "auto",
         "seed": 0,
     }
-    logger.info("engine_config=%s", engine_config)
     if args.validate_only:
+        logger.info("engine_config=%s", engine_config)
         print("Data, prompt lengths and batch plan validated; no accelerator inference started.")
         return
 
@@ -642,6 +645,7 @@ def main():
                 args.gpu_memory_utilization
             )
             provenance = {"accelerator": torch.cuda.get_device_name(0), "cuda": torch.version.cuda}
+        logger.info("engine_config=%s", engine_config)
         init_start = time.perf_counter()
         with GRLLM(
             model=str(args.model),

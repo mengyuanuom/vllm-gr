@@ -100,7 +100,7 @@ run_build() {
 
     if [[ ! -e "${XLLM_OPS_DIR}/.git" ]]; then
         if [[ -e "${XLLM_OPS_DIR}" && -n "$(find "${XLLM_OPS_DIR}" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
-            die "xllm-ops directory is not an empty Git checkout: ${XLLM_OPS_DIR}"
+            die "Expected an empty directory or an existing xllm-ops Git checkout: ${XLLM_OPS_DIR}"
         fi
         mkdir -p "$(dirname "${XLLM_OPS_DIR}")"
         log "Cloning ${XLLM_OPS_REPOSITORY} into ${XLLM_OPS_DIR}"
