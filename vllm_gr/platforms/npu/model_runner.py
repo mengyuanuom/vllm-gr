@@ -209,7 +209,9 @@ class AscendModelRunner:
         model = self.vllm_config.model_config
         batch, rows = beam_capacity(gr, self.vllm_config.scheduler_config)
         table = runtime_constraint_table(gr)
+        versioned_table = None
         if table is not None and table.enabled:
+            # The runner owns the raw backend for cleanup if preparation fails.
             self.constraint_backend = load_constraint_backend(
                 table,
                 device=self.device,
@@ -217,13 +219,14 @@ class AscendModelRunner:
                 dtype=model.dtype,
                 max_rows=rows,
             )
-            self.constraint_backend = versioned_constraint_table(
+            versioned_table = versioned_constraint_table(
                 self,
                 self.constraint_backend,
                 prepare_backend=lambda runner, backend: prepare_constraint_backend(
                     runner, backend, stage_lm_head=bool(options.get("stage_lm_head"))
                 ),
             )
+            self.constraint_backend = versioned_table
         tokenizer = None
         if gr.beam_sid_stage_vocab:
             from vllm.tokenizers import get_tokenizer
@@ -234,11 +237,9 @@ class AscendModelRunner:
                 trust_remote_code=model.trust_remote_code,
                 revision=model.tokenizer_revision,
             )
-        self.beam_execution = AscendBeamExecution(
-            self, gr, options, self.constraint_backend, tokenizer
-        )
+        self.beam_execution = AscendBeamExecution(self, gr, options, versioned_table, tokenizer)
         candidate_vocab = None
-        if self.constraint_backend is None:
+        if versioned_table is None:
             sid_vocab = self.beam_execution.sid_vocab
             candidate_vocab = (
                 model.get_vocab_size()
@@ -404,10 +405,6 @@ class AscendModelRunner:
         from .beam_runner import _retire_bound
 
         return _retire_bound(self, frame)
-
-    def cancel_finished_gr(self, finished):
-        assert self.beam_execution is not None
-        self.beam_execution.cancel_finished(finished)
 
     def sample_gr_stage(self, grammar_output=None):
         if grammar_output is not None:

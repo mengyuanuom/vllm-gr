@@ -219,9 +219,8 @@ def test_every_rank_must_report_same_initialized_implementation() -> None:
         )
 
 
-def test_auto_decode_rejects_different_resolved_modes_across_ranks() -> None:
+def test_readiness_rejects_different_resolved_modes_across_ranks() -> None:
     value = config()
-    assert GRConfig.from_vllm_config(value).npu_decode_execution is None
     first, second = worker(value), worker(value)
     second.model_runner._gr_attention_layers[0].impl.decode_mode = "xllm"
     reports = [readiness.worker_backend_readiness(rank) for rank in (first, second)]
@@ -265,19 +264,12 @@ def test_readiness_orders_missing_and_empty_decode_modes() -> None:
 def test_explicit_decode_and_per_kind_attention_are_honored(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from dataclasses import replace
-
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     from vllm_gr.platforms import current_gr_platform
-    from vllm_gr.platforms.attention import requested_ascend_decode_mode
 
     value = config()
-    gr = GRConfig.from_vllm_config(value)
-    monkeypatch.setattr(current_gr_platform, "requested_decode_mode", requested_ascend_decode_mode)
-    assert requested_ascend_decode_mode(gr) is None
-    assert requested_ascend_decode_mode(replace(gr, npu_decode_execution="cascade")) == "cascade"
-    replace(gr, npu_decode_execution="xllm").write_to_vllm_config(value)
+    monkeypatch.setattr(current_gr_platform, "requested_decode_mode", lambda gr: "xllm")
     value.attention_config.backend_per_kind = {"full_attention": AttentionBackendEnum.CUSTOM}
     report = readiness.worker_backend_readiness(worker(value))
     with pytest.raises(RuntimeError, match="requested decode mode"):
@@ -412,17 +404,15 @@ def test_remote_limits_do_not_invoke_another_platform_on_same_device(
     monkeypatch: pytest.MonkeyPatch,
     platform_class: str | None,
 ) -> None:
-    from dataclasses import asdict
-
     import vllm_gr.platforms
-    from tests.helpers.ascend_platform import AscendGRPlatform
+    from tests.helpers.gr_config import publish_test_limits
+    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
     from vllm_gr.v1.beam import admission as beam_requests
 
     native = config()
     native.scheduler_config = SimpleNamespace(max_num_batched_tokens=128)
-    limits = asdict(AscendGRPlatform().get_beam_limits(native))
-    limits["platform_class"] = platform_class
-    native.additional_config["vllm_gr_limits"] = limits
+    publish_test_limits(native, "npu")
+    native.additional_config["vllm_gr_limits"]["platform_class"] = platform_class
     builtin = AscendGRPlatform()
     builtin.validate_gr_request = Mock(side_effect=AssertionError("foreign policy was applied"))
     monkeypatch.setattr(vllm_gr.platforms, "get_current_gr_platform", lambda **kw: builtin)

@@ -422,11 +422,11 @@ def test_only_reviewed_device_calibrations(
         ({"platform": "vllm_gr.platforms.npu.platform.OtherPlatform"}, "native Ascend"),
         (
             {
-                "runner": "vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner",
-                "runner_classes": ["vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner"],
+                "runner": "other.model_runner.AscendModelRunner",
+                "runner_classes": ["other.model_runner.AscendModelRunner"],
                 "worker_identities": [
                     {
-                        "runner": "vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner",
+                        "runner": "other.model_runner.AscendModelRunner",
                         "device": "npu:0",
                         "native_v2": True,
                     }

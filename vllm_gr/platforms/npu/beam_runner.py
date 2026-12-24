@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import torch
 
@@ -42,6 +44,13 @@ from .ops.xllm_beam import (
     select_xllm_beams,
     supports_xllm_beam,
 )
+
+if TYPE_CHECKING:
+    from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+    from vllm_gr.v1.beam.dispatch import GRDispatchSession, GRStageMetadata
+
+    from .beam_state import BeamState
+    from .candidates import AscendConstraintBackend
 
 
 def _text_config(model_config):
@@ -84,7 +93,14 @@ def _retire_bound(runner, frame):
 
 
 class AscendBeamExecution:
-    def __init__(self, runner, gr_config, options, constraint_backend=None, tokenizer=None):
+    def __init__(
+        self,
+        runner,
+        gr_config,
+        options,
+        constraint_backend: VersionedConstraintTable | None = None,
+        tokenizer=None,
+    ):
         self.runner = runner
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
@@ -104,40 +120,35 @@ class AscendBeamExecution:
             self.sid_vocab = build_sid_stage_vocab(
                 tokenizer, _text_config(runner.vllm_config.model_config).vocab_size, runner.device
             )
-        if constraint_backend is not None:
-            from vllm_gr.constraints.versioned_table import VersionedConstraintTable
-
-            if not isinstance(constraint_backend, VersionedConstraintTable):
-                prepare_constraint_backend(
-                    runner, constraint_backend, stage_lm_head=self.stage_lm_head
-                )
-        elif self.stage_lm_head:
+        if constraint_backend is None and self.stage_lm_head:
             if self.sid_vocab is None:
                 raise ValueError("Stage LM Head needs an available stage vocabulary")
             self.projection = StageProjection.from_model(runner.get_model(), self.sid_vocab)
-        self.session = None
-        self.owner_generation = None
-        self.previous = None
-        self.pending = None
-        self.beams = None
-        self.suffix = None
-        self._suffix_scratch = None
-        self._temperatures = None
-        self._prefix_lens = None
+        self.session: GRDispatchSession | None = None
+        self.owner_generation: int | None = None
+        self.previous: GRStageMetadata | None = None
+        self.pending: (
+            tuple[GRStageMetadata, BeamBatchExecutionView, torch.Tensor | None, bool] | None
+        ) = None
+        self.beams: BeamState | None = None
+        self.suffix: PackedSuffixKV | None = None
+        self._suffix_scratch: torch.Tensor | None = None
+        self._temperatures: torch.Tensor | None = None
+        self._prefix_lens: torch.Tensor | None = None
         self._decode_positions: tuple[torch.Tensor, ...] = ()
         self._prompt_block_rows = ()
-        self._decode_block_table = None
+        self._decode_block_table: torch.Tensor | None = None
         self.trie_ids: tuple[int, ...] = ()
         self.request_ids: tuple[str, ...] = ()
         self.last_retirement = None
         self._failed = False
-        self._active_version = None
-        self._active_backend = None
-        self._terminal_pending = None
-        self._terminal_copy_stream = None
-        self._terminal_host_buffer = None
-        self._terminal_source = None
-        self._rejected_stage = None
+        self._active_version: str | None = None
+        self._active_backend: AscendConstraintBackend | None = None
+        self._terminal_pending: AscendAsyncBeamOutput | None = None
+        self._terminal_copy_stream: torch.Stream | None = None
+        self._terminal_host_buffer: torch.Tensor | None = None
+        self._terminal_source: torch.Tensor | None = None
+        self._rejected_stage: tuple[int, BeamBatchResult] | None = None
 
     def assert_drained(self):
         if (
@@ -149,16 +160,12 @@ class AscendBeamExecution:
 
     def refresh_projection_weights(self):
         """Rebuild derived LM-head rows for every retained table after reload."""
-        from vllm_gr.constraints.versioned_table import VersionedConstraintTable
-
         self.assert_drained()
         if not self.stage_lm_head:
             return
-        if isinstance(self.constraint_backend, VersionedConstraintTable):
+        if self.constraint_backend is not None:
             for backend in self.constraint_backend.tables.values():
                 prepare_constraint_backend(self.runner, backend, stage_lm_head=True)
-        elif self.constraint_backend is not None:
-            prepare_constraint_backend(self.runner, self.constraint_backend, stage_lm_head=True)
         elif self.sid_vocab is not None:
             projection = StageProjection.from_model(self.runner.get_model(), self.sid_vocab)
             if self.projection is not None:
@@ -190,8 +197,6 @@ class AscendBeamExecution:
         return 2 * rows * (kv + linear * (conv + recurrent)) * model.dtype.itemsize
 
     def execute(self, frame):
-        from vllm_gr.constraints.versioned_table import VersionedConstraintTable
-
         if self._failed:
             raise RuntimeError("Failed GR stage requires retirement")
         if self._terminal_pending is not None:
@@ -216,10 +221,8 @@ class AscendBeamExecution:
                     raise ValueError("Ascend GDN Beam requires a single request")
                 if metadata.session_init is None:
                     raise ValueError("GR Prefill requires session_init")
-                if isinstance(self.constraint_backend, VersionedConstraintTable):
+                if self.constraint_backend is not None:
                     self._active_version, self._active_backend = self.constraint_backend.acquire()
-                else:
-                    self._active_backend = self.constraint_backend
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
                 self._prepare_session_inputs(metadata, view)
                 cached_tokens = metadata.user_kv_cached_tokens
@@ -434,6 +437,7 @@ class AscendBeamExecution:
                 rejected=True,
             )
         temperatures = self._temperatures
+        assert logits is not None and temperatures is not None
         if self._active_backend is not None:
             prefixes = torch.zeros(
                 (view.num_execution_rows, 3), dtype=torch.int32, device=logits.device
@@ -501,6 +505,7 @@ class AscendBeamExecution:
             # Omit grouped in-place copies for 256-wide KV.
             decision = BeamDecision(self.beams, parents)
         if metadata.kind is GRStageKind.DECODE:
+            assert metadata.decode_step is not None
             self._reorder_suffix(view, decision, metadata.decode_step)
         return attach_stage_receipt(output, metadata)
 
@@ -612,6 +617,7 @@ class AscendBeamExecution:
         version, self._active_version = self._active_version, None
         self._active_backend = None
         if version is not None:
+            assert self.constraint_backend is not None
             self.constraint_backend.release(version)
 
     def retire(self, frame):

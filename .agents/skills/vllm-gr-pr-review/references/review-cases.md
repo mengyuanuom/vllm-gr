@@ -39,8 +39,8 @@ the paths available to the next Decode step.
 ## Multi-request KV offsets
 
 Suppose an intermediate NPU step localizes only the parent indices. In
-[`advance_beams_xllm`](../../../../vllm_gr/v1/worker/npu/v2/beam_state.py),
-inspect both inputs to `suffix.reorder_xllm` after `beam_search_group`.
+[`select_xllm_beams`](../../../../vllm_gr/platforms/npu/ops/xllm_beam.py),
+inspect both inputs to `reorder_xllm_suffix` after `beam_search_group`.
 For two requests at synthetic width four, the second row starts at four.
 
 | Second request | Operator output | Request-local input |
@@ -48,20 +48,20 @@ For two requests at synthetic width four, the second row starts at four.
 | Parents | `[4, 6, 6, 7]` | `[0, 2, 2, 3]` |
 | Cumulative child counts | `[5, 5, 7, 8]` | `[1, 1, 3, 4]` |
 
+For the second request, K must change from `[20, 21, 22, 23]` to
+`[20, 22, 22, 23]` and V from `[40, 41, 42, 43]` to `[40, 42, 42, 43]`.
+Children 1 and 2 both inherit the history of local parent 2.
+
 Leaving the prefix global describes eight children in a four-row slot.
 The reorder can copy the wrong KV history into the next step. A single
 request hides the error because its offset is zero.
 
-Check both arrays and the writes. The
-[two-slot host test](../../../../tests/v1/beam/test_beam_decision.py)
-starts the second slot with keys `[20, 21, 22, 23]` and values
-`[40, 41, 42, 43]`. Expect `[20, 22, 22, 23]` and `[40, 42, 42, 43]`.
-That test exercises `_finalize_decision`. For V2, run
-[`test_v2_xllm_decision_updates_beams_and_packed_kv`](../../../../tests/kernels/test_select_unshared_kv_npu.py)
-on Ascend with its two requests at width 64. Check the consumer before
-flagging offset arithmetic. The separate `reorder_to` path adds an offset
-because it gathers from flattened storage. Compare the writes with the
-[per-request scalar reference](../../../../tests/v1/beam/test_per_parent_widths_npu.py).
+Check both arrays and the writes in the
+[native test](../../../../tests/ascend/test_xllm_beam.py). Run
+`test_real_xllm_group_reorder_and_terminal` on Ascend with two requests
+at width 32. The separate `reorder_to` path adds an offset because it
+gathers from flattened storage. Compare the writes with the
+[per-request scalar reference](../../../../tests/ascend/test_beam_state.py).
 
 ## Scheduler cleanup
 

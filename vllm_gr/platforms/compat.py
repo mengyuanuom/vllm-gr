@@ -14,10 +14,6 @@ SUPPORTED_NPU_TORCH_VERSION = "2.14.0"
 SUPPORTED_TORCH_NPU_VERSION = "2.14.0"
 SUPPORTED_TRITON_ASCEND_VERSION = "3.6.0.post2"
 SUPPORTED_CANN_VERSION = "9.3.0"
-# Only the legacy platforms/ascend provider checks this pin. Native Ascend
-# uses platforms/npu/runtime.py and does not install vLLM-Ascend.
-SUPPORTED_EXTERNAL_ASCEND_VLLM_VERSION = "0.34.0"
-SUPPORTED_VLLM_ASCEND_VERSION = "0.34.0rc1"
 #: ROCm builds vLLM from source; accept the pinned release tag and its local ROCm suffix.
 SUPPORTED_ROCM_VLLM_VERSION_RANGE = f"=={SUPPORTED_VLLM_VERSION}"
 

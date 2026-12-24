@@ -21,10 +21,9 @@ and Python bindings.
   `causal_conv1d_update` through `cann_ops_transformer.ops`. Check the active
   operator search path if another vendor also registers `CausalConv1d`.
 - Full attention uses CANN fused inference attention (FIA) for both Prefill
-  and Decode. Leave `gr.npu_decode_execution` unset. Explicit `xllm` and
-  `cascade` modes are rejected for this model. Worker readiness reports
-  `fia`. Eligible Decode steps can use xLLM Beam selection. The worker
-  gathers suffix KV and GDN state using the same parent indices.
+  and Decode. Worker readiness reports `fia`. Eligible Decode steps can
+  use xLLM Beam selection. The worker gathers suffix KV and GDN state
+  using the same parent indices.
 
 This path requires no additional xLLM build targets, separate FLA package or
 vLLM-Ascend plugin. Operator availability depends on the device and runtime.

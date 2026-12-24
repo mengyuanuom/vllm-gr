@@ -372,7 +372,7 @@ def test_pause_returns_upstream_drain_future_without_custom_polling() -> None:
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize("unsupported", ["disabled", "npu", "sync", "unsupported"])
+@pytest.mark.parametrize("unsupported", ["disabled", "cpu", "sync", "unsupported"])
 def test_trie_rejects_unsupported_execution_before_worker_rpc(
     unsupported: str, reload_platform: SimpleNamespace
 ) -> None:
@@ -382,8 +382,8 @@ def test_trie_rejects_unsupported_execution_before_worker_rpc(
         config.constraint = None
     elif unsupported == "unsupported":
         reload_platform.supports_online_trie_reload = False
-    elif unsupported == "npu":
-        config.constraint.table.backend.value = "npu"
+    elif unsupported == "cpu":
+        config.constraint.table.backend.value = "cpu"
     else:
         core.vllm_config.scheduler_config.async_scheduling = False
     result = reload_trie(core, "/v2", "v2")

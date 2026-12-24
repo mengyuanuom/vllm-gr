@@ -31,11 +31,16 @@ def _reference(
     count = min(top_k, vocab)
     selected = scores[:, :count]
     valid = torch.isfinite(selected)
+    selected_ids = torch.where(valid, ids[:, :count], 0).to(torch.int32)
+    logprobs = (selected - normalizer).masked_fill(~valid, -float("inf"))
+    if count == top_k:
+        return selected_ids, logprobs, valid
+
     out_ids = torch.zeros((rows, top_k), dtype=torch.int32, device=logits.device)
     out_probs = torch.full((rows, top_k), -float("inf"), dtype=torch.float32, device=logits.device)
     out_valid = torch.zeros((rows, top_k), dtype=torch.bool, device=logits.device)
-    out_ids[:, :count] = torch.where(valid, ids[:, :count], 0).to(torch.int32)
-    out_probs[:, :count] = (selected - normalizer).masked_fill(~valid, -float("inf"))
+    out_ids[:, :count] = selected_ids
+    out_probs[:, :count] = logprobs
     out_valid[:, :count] = valid
     return out_ids, out_probs, out_valid
 
@@ -43,6 +48,9 @@ def _reference(
 def _check(logits: torch.Tensor, temperatures: torch.Tensor, top_k: int) -> None:
     expected = _reference(logits, temperatures, top_k)
     actual = select_unconstrained_candidates(logits, temperatures, top_k)
+    assert all(
+        t.is_contiguous() for t in (*expected, actual.token_ids, actual.logprobs, actual.valid_mask)
+    )
     torch.testing.assert_close(actual.token_ids, expected[0], atol=0, rtol=0)
     torch.testing.assert_close(actual.valid_mask, expected[2], atol=0, rtol=0)
     torch.testing.assert_close(actual.logprobs, expected[1], atol=1e-5, rtol=1.3e-6)

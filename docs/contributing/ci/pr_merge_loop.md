@@ -45,8 +45,8 @@ The CUDA and NPU `ready` pipelines each run a single L2 OneRec offline/online
 parity case on their respective devices. Both start separate engines with
 separate compile caches and compare ordered beam tokens and scores for one
 prompt. The CUDA case uses constrained Beam Search with ModelRunner V2 and the
-default capture batch sizes. The NPU case uses the vendor ModelRunner V2 with Ascend
-graph replay. Broader OneRec coverage runs in L3 Merge.
+default capture batch sizes. The NPU case uses the native `AscendModelRunner`
+with graph replay. Broader OneRec coverage runs in L3 Merge.
 
 See the [CPU L1 comparison](l1_parity.md) for the optional paired test on main.
 
@@ -109,7 +109,7 @@ existing Ready tests still run.
 | Scheduler, engine, configuration, runtime initialization or shared Beam, worker, attention, operator or constraint code | Both jobs below |
 | The public Beam API in `vllm_gr/entrypoints/llm.py`, requests and sessions under `vllm_gr/entrypoints/beam_search/`, or sampling parameters in `vllm_gr/sampling_params.py` | Both jobs below |
 | CUDA worker, backend, operator, platform or Beam prefix calibration and policy | [OneRec scheduler](../../../.buildkite/test-cuda-merge.yml) on L4 |
-| Ascend or NPU worker, backend, operator, platform or NPU build tools | [NPU E2E](../../../.buildkite/test-npu-merge.yml) on A2B3 |
+| Ascend worker, backend, operator, platform or NPU build tools | [NPU E2E](../../../.buildkite/test-npu-merge.yml) on A2 |
 
 For example, a change to `vllm_gr/v1/core/sched/scheduler_patch.py` selects
 both jobs. A change under `vllm_gr/v1/worker/cuda/` selects only the extra
@@ -122,6 +122,20 @@ but no `merge-test`, [native NPU Nightly](../../../tools/ci/run_native_npu_tests
 already covers the NPU Merge tests. Ready still adds the CUDA scheduler job
 for CUDA or shared changes because CUDA Nightly omits it.
 
+### Ready coverage experiment
+
+Set `VLLM_GR_READY_SHADOW=1` to add an advisory Buildkite annotation for
+webhook PR builds with only the `ready` label. The selector lists proposed
+skips and their reasons. It always uploads the original steps, including
+CPU L1 on the CUDA image and any additional L3 jobs. An annotation failure
+does not block the upload.
+
+Both sides of a rename and every other changed path must match the same
+explicit `SHADOW_PATHS` allowlist. Unresolved diffs and unlisted paths
+produce no proposed skips. Drafts, rebuilds, retries, combined labels and
+nightly builds are outside the experiment. Compare the proposed job keys
+with actual failures on the same revision before considering a routing change.
+
 ### Buildkite nightly tests
 
 The [CUDA nightly](../../../.buildkite/test-cuda-nightly.yml) and
@@ -129,6 +143,9 @@ The [CUDA nightly](../../../.buildkite/test-cuda-nightly.yml) and
 device tests by directory, with separate jobs for full-model E2E tests.
 CUDA tests that inspect the in-process engine run in a separate kernel job.
 The E2E jobs upload JSON results from their pytest temporary directories.
+The dedicated [NPU offline benchmark](../../../tests/e2e/test_npu_offline_benchmark.py)
+job checks for a visible device before starting pytest. A missing runtime
+or unavailable device fails the job. Local host runs can still skip the test.
 
 Both pipelines run on `main` builds with `NIGHTLY=1`, or non-draft PRs
 targeting `main` with the `nightly-test` label. Nightly uploads depend on

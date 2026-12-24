@@ -7,11 +7,11 @@ provided by this wheel.
 
 ## Native runtime
 
-The [A2 image](../../../docker/Dockerfile.npu.ci) targets Linux ARM64 and
-Ascend 910B. It builds vLLM 0.36.0rc0 with `VLLM_TARGET_DEVICE=empty` and
+The [A2 image](../../../docker/Dockerfile.npu.ci) targets Linux ARM64.
+It builds vLLM 0.36.0rc0 with `VLLM_TARGET_DEVICE=empty` and
 uses CANN 9.3.0, Torch 2.14.0, torch-npu 2.14.0 and HCCL.
 
-The tested 910B configuration pairs the CPU build of Torch 2.14.0 with
+The tested A2 configuration pairs the CPU build of Torch 2.14.0 with
 torch-npu 2.14.0. GR checks both public versions at startup. The minimum
 compatible pair for CANN 9.3.0 has not been established. The upstream
 vLLM build dependency alone does not establish that minimum for the
@@ -68,6 +68,8 @@ python -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin --strict-test-
 
 Use the same plugin selection in every driver and worker process.
 `vllm_gr_ascend` is the vLLM platform entry point registered by GR.
+If you are upgrading, [check saved configurations and Python calls](../../configuration/README.md#upgrade-saved-configurations-and-python-calls)
+before starting the engine.
 For `vllm ... --gr`, also enable [CLI dispatch](../../cli/README.md#enable-gr-dispatch).
 
 ## Verify the runtime

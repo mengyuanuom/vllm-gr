@@ -187,6 +187,9 @@ class GRPlatform(Platform):
             selected_backend, attn_selector_config=attn_selector_config, num_heads=num_heads
         )
 
+    def validate_constraint_backend(self, *, device, dtype, max_rows, max_top_k) -> None:
+        """Optionally reject unsupported device settings before reading the artifact."""
+
     def create_constraint_backend(self, table, *, device, dtype, max_rows, max_top_k):
         """Build a worker-owned canonical constraint operator from a validated table."""
         raise NotImplementedError(f"{self.backend_id} has no canonical constraint backend")

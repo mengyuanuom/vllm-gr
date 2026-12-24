@@ -10,7 +10,6 @@ import torch
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
-from vllm_gr.platforms.attention import requested_ascend_decode_mode
 from vllm_gr.platforms.errors import GRDeviceRequestError
 
 if TYPE_CHECKING:
@@ -50,8 +49,6 @@ def validate_runtime(config: VllmConfig, device_type: str, worker_cls: str) -> N
 
 def validate_deployment(config, gr: GRConfig) -> None:
     """Admit one complete prompt and the exact graph plan used by the hybrid decoder."""
-    if requested_ascend_decode_mode(gr) is not None:
-        raise ValueError("Qwen3.5 uses CANN FIA for Decode. Leave gr.npu_decode_execution unset")
     plan = gr.deployment
     if 1 not in plan.beam_batch_sizes:
         raise ValueError("Qwen3.5 MoE Beam requires 1 in gr.beam_batch_sizes")

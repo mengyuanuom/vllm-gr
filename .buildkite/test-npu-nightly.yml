@@ -31,6 +31,8 @@ steps:
       VLLM_PLUGINS: vllm_gr,vllm_gr_ascend
       VLLM_WORKER_MULTIPROC_METHOD: spawn
     command: >-
+      python -c 'import sys, torch, torch_npu;
+      torch.npu.is_available() or sys.exit("NPU offline benchmark requires a visible Ascend device")' &&
       python -m pytest -sv --run-slow --strict-test-levels
       -m 'l4 and npu_test' tests/e2e/test_npu_offline_benchmark.py
     artifact_paths:

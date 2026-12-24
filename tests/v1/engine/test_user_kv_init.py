@@ -21,12 +21,12 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-from tests.helpers.ascend_platform import AscendGRPlatform
 from tests.helpers.gr_config import config_host
 from vllm_gr import platforms
 from vllm_gr.config.models import GRConfig, UserKVConfig
 from vllm_gr.engine import arg_utils
 from vllm_gr.platforms.interface import GRPlatform, UnspecifiedGRPlatform
+from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
 from vllm_gr.v1.engine import worker_readiness
 from vllm_gr.v1.engine.engine_core_patch import make_patched_engine_init
 from vllm_gr.v1.engine.user_kv_init import init_user_kv_cache
@@ -35,9 +35,9 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 _GRAPH_RPC = "get_gr_beam_graph_runtime_stats"
 _CAPTURES = {
-    "gr_prefill_captures": [[16, 1], [64, 2]],
-    "gr_prefill_kv_bounds": {"16:1": 32, "64:2": 128},
-    "captured_shapes": [(1, 8), (2, 16)],
+    "gr_prefill_kv_bounds": {"16:1": 128},
+    "gr_prefill_captures": [(16, 1), (64, 2)],
+    "decode_shapes": [(1, 8), (2, 16)],
 }
 _INVALID_CONFIGS = [
     pytest.param("unsupported", r"^gr\.user_kv is not supported on this platform$", id="platform"),
@@ -47,11 +47,10 @@ _INVALID_CONFIGS = [
 
 
 def _runtime(*, enabled: bool = True) -> SimpleNamespace:
-    runtime: SimpleNamespace = config_host()
+    runtime: SimpleNamespace = config_host(device="npu")
     runtime.attention_config = SimpleNamespace(use_non_causal=False)
     runtime.device_config = SimpleNamespace(device_type="npu")
     runtime.model_config.enforce_eager = False
-    runtime.model_config.disable_cascade_attn = False
     runtime.parallel_config = SimpleNamespace(world_size=1)
     user_kv = UserKVConfig(True, "test", 1, 2) if enabled else UserKVConfig()
     GRConfig(beam_max_width=8, user_kv=user_kv).write_to_vllm_config(runtime)
@@ -145,7 +144,7 @@ def test_user_kv_init_accepts_ascend_normalized_config(
     policy.validate_prefill(16, 32)
     policy.validate_decode_width(8)
     with pytest.raises(ValueError, match="exact TND Prefill"):
-        policy.validate_prefill(16, 33)
+        policy.validate_prefill(16, 129)
     with pytest.raises(ValueError, match="xllm Beam FULL"):
         policy.validate_decode_width(16)
     engine.model_executor.shutdown.assert_not_called()
@@ -237,12 +236,12 @@ def test_user_kv_native_kv_validation_precedes_graph_probe(
         ),
         pytest.param([None], "invalid Ascend Worker graph report", id="malformed-report"),
         pytest.param(
-            [{**_CAPTURES, "gr_prefill_kv_bounds": {}}],
+            [{**_CAPTURES, "gr_prefill_captures": [(64, 2)]}],
             "TND Prefill and xllm Beam FULL captures",
             id="missing-prefill",
         ),
         pytest.param(
-            [{**_CAPTURES, "captured_shapes": [(2, 16)]}],
+            [{**_CAPTURES, "decode_shapes": [(2, 16)]}],
             "TND Prefill and xllm Beam FULL captures",
             id="missing-decode",
         ),

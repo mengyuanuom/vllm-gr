@@ -2,15 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Read attention selections using the platform's pinned vLLM KV API."""
 
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from vllm_gr.config import GRConfig
-
-
-def requested_ascend_decode_mode(gr: "GRConfig") -> str | None:
-    mode = gr.npu_decode_execution
-    return None if mode in (None, "auto") else mode
+from typing import Any
 
 
 def collect_attention_by_kind(runner: Any) -> dict[str, list[str]]:

@@ -3,9 +3,11 @@
 """Check test and benchmark entry points in the Buildkite pipelines."""
 
 import json
+import os
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import yaml
@@ -72,7 +74,7 @@ def _assert_single_pytest_target(args: list[str], name: str) -> None:
     assert collected.stdout.count("<Function ") == 1
 
 
-def test_npu_nightly_offline_benchmark_matrix() -> None:
+def test_npu_nightly_offline_benchmark_matrix(tmp_path: Path) -> None:
     nightly = yaml.safe_load((REPO_ROOT / ".buildkite/test-npu-nightly.yml").read_text())
     (job,) = [step for step in nightly["steps"] if step.get("key") == "npu-e2e-benchmark"]
     assert job["depends_on"] == "upload-npu-nightly-pipeline"
@@ -80,7 +82,27 @@ def test_npu_nightly_offline_benchmark_matrix() -> None:
     assert job["env"]["VLLM_GR_TARGET_DEVICE"] == "npu"
     assert job["env"]["VLLM_PLUGINS"] == "vllm_gr,vllm_gr_ascend"
     assert "generated_data/benchmark_e2e/**/vllm-gr-npu-e2e.json" in job["artifact_paths"]
-    args = shlex.split(job["command"])
+    preflight, separator, command = job["command"].partition("&&")
+    assert separator
+    check = shlex.split(preflight)
+    assert check[:2] == ["python", "-c"]
+    # Isolate the probe from any installed accelerator runtime on the CI host.
+    (tmp_path / "torch.py").write_text(
+        "import os, types\nnpu = types.SimpleNamespace(is_available=lambda: os.environ['VISIBLE'] == '1')\n"
+    )
+    for installed, visible in ((False, True), (True, False), (True, True)):
+        if installed:
+            (tmp_path / "torch_npu.py").touch()
+        result = subprocess.run(
+            [sys.executable, "-S", *check[1:]],
+            cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": "", "VISIBLE": str(int(visible))},
+            capture_output=True,
+            text=True,
+        )
+        assert (result.returncode == 0) == (installed and visible), result.stderr
+
+    args = shlex.split(command)
     assert args[args.index("-m", args.index("pytest")) + 1] == "l4 and npu_test"
     assert "--run-slow" in args and "--strict-test-levels" in args
     assert args[-1] == "tests/e2e/test_npu_offline_benchmark.py"

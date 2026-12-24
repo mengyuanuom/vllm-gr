@@ -7,14 +7,6 @@ import torch
 DECODE_MODE = "fia"
 
 
-def is_available() -> bool:
-    try:
-        import torch_npu
-    except ImportError:
-        return False
-    return callable(getattr(torch_npu, "npu_fused_infer_attention_score_v2", None))
-
-
 def full_attention(layer, query, key, value, kv_cache, metadata, scale):
     from ..attention import BeamDecodeMetadata
 

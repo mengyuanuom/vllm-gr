@@ -151,19 +151,6 @@ def test_hybrid_admission_uses_published_limits(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.parametrize("eager", [True, False])  # type: ignore[misc]
-@pytest.mark.parametrize("mode", ["xllm", "cascade"])  # type: ignore[misc]
-def test_qwen35_rejects_explicit_decode_modes(eager: bool, mode: str) -> None:
-    from vllm_gr.config.models import NPUDecodeExecution
-    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
-
-    config = _config() if eager else _graph_config()
-    gr = GRConfig.from_vllm_config(config)
-    replace(gr, npu_decode_execution=NPUDecodeExecution(mode)).write_to_vllm_config(config)
-    with pytest.raises(ValueError, match="CANN FIA" if mode == "xllm" else "cascade"):
-        AscendGRPlatform().check_and_update_gr_config(config)
-
-
-@pytest.mark.parametrize("eager", [True, False])  # type: ignore[misc]
 def test_qwen35_uses_native_graph_defaults(eager: bool) -> None:
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
@@ -336,6 +323,7 @@ def _request(length: int = 10240, width: int = 128) -> SimpleNamespace:
         items=(SimpleNamespace(request=req),),
         beam_params=SimpleNamespace(
             beam_width=width,
+            temperature=1.0,
             dynamic_beam_widths=(width,) * 3,
             per_parent_beam_widths=(width,) * 3,
             candidate_width=width,

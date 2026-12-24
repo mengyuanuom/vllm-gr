@@ -39,8 +39,8 @@ range before allocating a native request or worker session. The selection stays
 with the request across all generation stages and parent-beam reordering. A
 mixed-Trie batch can therefore share one model forward while applying different
 catalog constraints to its rows. The selector identifies a Trie within the
-table. [Online catalog reload](../feature/weight_update.md#update-lifecycle)
-can change which table version serves a later lookup.
+table. The [reload contract](../feature/weight_update.md#online-catalog-replacement)
+defines when a session can observe a new table version.
 
 ## Device execution
 

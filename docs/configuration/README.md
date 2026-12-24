@@ -306,9 +306,9 @@ scheduling and TP/PP/DP/DCP/PCP all equal to one.
 decoder path for one BF16 prompt on one Ascend 950 NPU. Set the native
 `mamba_cache_dtype` and `mamba_ssm_cache_dtype` arguments to `"bfloat16"`
 for the convolution history and recurrent state. It requires a single exact
-Prefill bucket and a fixed Beam width when graphs are enabled. Leave
-`gr.npu_decode_execution` unset so the native backend selects CANN FIA for
-Qwen3.5 and xLLM XAttention for supported 128-wide Qwen3 decoders.
+Prefill bucket and a fixed Beam width when graphs are enabled. The native
+backend selects CANN FIA for Qwen3.5 and xLLM XAttention for supported
+128-wide Qwen3 decoders.
 
 The logical Beam batch size must be in `gr.beam_batch_sizes`, subject to
 `max-num-active-seqs` when set. With `VLLM_ENABLE_STARTUP_PLAN=1`, Ascend GR
@@ -318,20 +318,27 @@ See [Resolved plan](../design/feature/ascend_kv_startup_plan.md#resolved-plan).
 
 ### xLLM fixed-width Beam decision
 
-On Ascend V2 with xLLM Decode, `gr.npu_xllm_beam_decision` defaults to
-`true`. Set it to `false` to use the standard V2 decision path for all
-shapes. Ascend V2 prefers xLLM operators for eligible steps. Intermediate
-Decode uses `beam_search_group` and `select_unshared_kv` for fixed widths
-that are multiples of 8 up to 128, with the same per-parent candidate count.
-The largest copy of the physical BF16 suffix bank must fit in the
-`select_unshared_kv` buffer for each K/V plane. Wider middle-step shapes use
-standard V2 pending device validation. The final Decode uses
-`beam_search_rec_final_select` for aligned result widths (multiples of 32)
-and candidate counts (multiples of 8) that fit its merge buffer. Prefill,
-dynamic schedules, and unsupported shapes use the standard decision path.
+After the forward pass, `gr.npu_xllm_beam_decision` (default `true`) lets
+the runner use xLLM to select surviving beams. The XAttention path can
+also use xLLM to reorder suffix KV. Qwen3.5 gathers suffix KV and GDN
+state with the same parent indices. Set the option to `false` to use the
+standard ModelRunner V2 decision for every step.
 
-xLLM groups intermediate results by parent. Exact score ties at the selection
-boundary can retain different candidates from the standard stable V2 ordering.
+The xLLM decision operators require 1 to 48 requests and a fixed Beam width
+W. Every step must use the same W and take W candidates per parent. The
+request must also return W sequences. The runner checks each Decode step
+separately against these additional limits.
+
+| Decode step | Width and storage requirements |
+| --- | --- |
+| Intermediate | W is a multiple of 8 up to 128. Each copy of the full physical suffix history must fit in 95 KiB per K/V plane. |
+| Final | W is a multiple of 32 up to 1024. There is no KV copy. |
+
+Prefill and ineligible steps use the standard decision. For example, with
+W = 16 and enough buffer space, xLLM can select intermediate beams while
+the standard decision selects the final results. Exact score ties can
+change which beams survive. See [KV reorder](../design/feature/npu_decode_execution.md#kv-reorder)
+for the operator sequence.
 
 ### Full-vocabulary generation
 
@@ -343,12 +350,10 @@ Beam width and increase `gr.max_decode_steps` up to 6. A request's `max_tokens`
 selects its length within that capacity; raising the capacity does not lengthen
 shorter requests.
 
-The Ascend V2 runner reorders suffix KV in workspace buffers sized for the
-configured capacity. See
-[Ascend validation scope](../design/feature/npu_decode_execution.md#validation)
-for the measured model geometry and
-[candidate scores](../design/feature/npu_decode_execution.md#candidate-selection)
-for normalization and tie handling.
+See [candidate scores](../design/feature/npu_decode_execution.md#candidate-selection)
+for normalization and tie handling, and
+[Ascend validation](../design/feature/npu_decode_execution.md#validation)
+for the OneRec checks.
 
 ### SID token families without a catalog
 
@@ -412,6 +417,23 @@ artifact, write `table.yaml` and select a catalog per prompt.
 
 For driver/worker serialization and resolved capacities, see the
 [configuration lifecycle](../design/architecture_overview.md#configuration-lifecycle).
+
+## Upgrade saved configurations and Python calls
+
+Ascend Beam Decode needs no backend selector. When upgrading an existing
+deployment, check saved settings on every device, including CUDA snapshots.
+
+- Delete `gr.npu_decode_execution` from YAML and serialized mappings. The
+  parser rejects the key even if the value is `null`. No replacement is needed.
+- Move `additional_config.ascend_gr.stage_lm_head` to `gr.npu_stage_lm_head`
+  in the startup configuration.
+- If an older `GRConfig(...)` call passed the Decode selector as its fifth
+  positional argument, remove it and name the remaining options to prevent
+  a silent shift. For example, replace
+  `GRConfig(None, False, 16, 2, None, False)` with
+  `GRConfig(None, False, 16, 2, npu_xllm_beam_decision=False)`.
+- Remove the `enable_npu_stage_vocab` and `stage_lm_head` arguments from
+  `load_constraint_backend()`, even when their value is `False`.
 
 ## Migrate from `configs/`
 

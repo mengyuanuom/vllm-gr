@@ -123,13 +123,18 @@ python tools/constraints/build_constraint_table.py \
 
 ## Write the server configuration
 
-Generate the server YAML using the printed digest values. On CUDA, both
-the preparer and the commands below disable IR wrapping for OneRec. HTTP,
-gRPC and offline evaluation share this setting.
+Generate the server YAML using the printed digest values. On Ascend,
+`--constraint-backend npu` tells the preparer to write `backend: platform`
+under `gr.constraint_table`. Use the same mapping below. On CUDA, both
+the preparer and the commands below disable IR wrapping for OneRec.
 
 ```bash
 ARTIFACT_DIGEST=$(awk '$1 == "artifact_digest:" {print $2}' "$ONEREC_WORKDIR/digests.txt")
 TOKENIZER_DIGEST=$(awk '$1 == "tokenizer_digest:" {print $2}' "$ONEREC_WORKDIR/digests.txt")
+TABLE_BACKEND="$ONEREC_BACKEND"
+if [ "$ONEREC_BACKEND" = npu ]; then
+  TABLE_BACKEND=platform
+fi
 cat > "$ONEREC_WORKDIR/vllm_gr_config.yaml" <<EOF
 attention-config:
   backend: CUSTOM
@@ -142,7 +147,7 @@ gr:
   max_decode_steps: 3
   constraint_mode: table
   constraint_table:
-    backend: $ONEREC_BACKEND
+    backend: $TABLE_BACKEND
     max_top_k: 128
     path: "$ONEREC_WORKDIR/constraint_table.safetensors"
     format: constraint_table_v1

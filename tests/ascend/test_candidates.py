@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
@@ -22,8 +22,6 @@ from vllm_gr.constraints.backend import (
     SelectionRequest,
 )
 from vllm_gr.constraints.json_compiler import compile_relations_json
-from vllm_gr.ops.npu import rec_constrained_topk as _rec_topk
-from vllm_gr.ops.npu.rec_constrained_topk import rec_constrained_topk_npu
 from vllm_gr.platforms.npu.candidates import (
     AscendConstraintBackend,
     StageProjection,
@@ -126,13 +124,13 @@ class _TableTokenizer:
         return [int(token) for token in tokens]
 
 
-def _table() -> Any:
+def _table(roots: list[list[tuple[int, int, int]]] | None = None, *, vocab_size: int = 512) -> Any:
     return ConstraintTableArtifactCompiler(
-        _TableTokenizer(), 512, tokenizer_digest="sha256:" + "b" * 64
+        _TableTokenizer(), vocab_size, tokenizer_digest="sha256:" + "b" * 64
     ).compile_tries(
         [
             compile_relations_json([[str(token) for token in triple] for triple in root])
-            for root in _ROOTS
+            for root in (_ROOTS if roots is None else roots)
         ]
     )
 
@@ -395,6 +393,110 @@ def test_host_routing_ignores_device_root_metadata() -> None:
         backend.close()
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_constrained_topk_rejects_active_last_vocab_prefix() -> None:
+    table = _table([[(5, 1, 2)]], vocab_size=6)
+    with pytest.raises(ValueError, match="vocab_size - 1"):
+        AscendConstraintBackend(table, device=torch.device("cpu"), max_top_k=1, max_rows=1)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_direct_topk_normalizes_over_legal_continuations() -> None:
+    from tests.helpers.npu import require_npu
+    from vllm_gr.ops import rec_constrained_topk
+
+    require_npu()
+    device = torch.device("npu:0")
+    tables = [torch.tensor(array, device=device) for array in npu_trie_arrays(_table(), 0)]
+    # Only 221 is legal for the first two rows. The third allows both 101 and 211.
+    prefixes = torch.tensor([[53, 137, 0], [53, 137, 0], [11, 7, 0]], device=device)
+    logits = torch.zeros(3, 512, device=device)
+    logits[1, 0] = 8
+    logits[2, 211] = 1
+    tokens, scores = rec_constrained_topk(
+        logits,
+        prefixes,
+        *tables,
+        temperatures=torch.tensor([1.0, 1.0, 0.5], device=device),
+        current_step=2,
+        top_k=1,
+    )
+    assert tokens.dtype == torch.int32
+    assert scores.dtype == torch.float32
+    assert tokens.tolist() == [[221], [221], [211]]
+    expected = torch.tensor([0.0, 2.0]).log_softmax(0)[1]
+    torch.testing.assert_close(scores.cpu().flatten(), torch.tensor([0.0, 0.0, expected]))
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize("step", [0, 1, 2])  # type: ignore[misc]
+@pytest.mark.parametrize("broadcast", [False, True])  # type: ignore[misc]
+def test_direct_topk_accepts_column_temperatures(step: int, broadcast: bool) -> None:
+    from tests.helpers.npu import require_npu
+    from vllm_gr.ops import rec_constrained_topk
+
+    require_npu()
+    device = torch.device("npu:0")
+    # With K=1, the four and two legal continuations use separate buckets at step 1.
+    root = [(1, i, 0) for i in range(1, 5)] + [(2, 1, 0), (2, 2, 0)]
+    root += [(1, 1, 1), (2, 1, 1)]
+    table = _table([root], vocab_size=6)
+    tables = [torch.tensor(array, device=device) for array in npu_trie_arrays(table, 0)]
+    logits = torch.arange(6, dtype=torch.float32, device=device).repeat(2, 1)
+    prefixes = torch.tensor([[1, 1], [2, 1]], device=device)
+    temps = torch.tensor([2.0] if broadcast else [1.0, 2.0], device=device)
+    vector = rec_constrained_topk(logits, prefixes, *tables, temps, step, 1)
+    column = rec_constrained_topk(logits, prefixes, *tables, temps[:, None], step, 1)
+    torch.testing.assert_close(column, vector, rtol=0, atol=0)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize("step", [1, 2])  # type: ignore[misc]
+def test_direct_topk_checks_active_degree_and_prefix(step: int) -> None:
+    from tests.helpers.npu import require_npu
+    from vllm_gr.ops import rec_constrained_topk
+
+    require_npu()
+    device = torch.device("npu:0")
+    # Both (1,) and (1, 2) allow tokens 1..4. Invalid (0, 8) also encodes to key 8.
+    root = [(1, i, 1) for i in (1, 3, 4)] + [(1, 2, i) for i in range(1, 5)]
+    table = _table([root], vocab_size=6)
+    tables = [torch.tensor(array, device=device) for array in npu_trie_arrays(table, 0)]
+    prefixes = torch.tensor([[1, 2, 0], [0, 8, 0], [-1, 2, 0], [6, 2, 0]], device=device)
+    logits = torch.tensor([[0.0, 1.0, 2.0, 3.0, 8.0, 0.0]], device=device).repeat(4, 1)
+    temperatures = torch.ones(4, device=device)
+
+    def select(prefix: torch.Tensor, bound: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens, scores = rec_constrained_topk(
+            logits,
+            prefix,
+            *tables,
+            temperatures,
+            step,
+            1,
+            max_prefix1_degree=bound if step == 1 else 0,
+            max_prefix2_degree=bound if step == 2 else 0,
+        )
+        return tokens, scores
+
+    for bound in (-1, 2, 3):
+        with pytest.raises(ValueError, match=f"max_prefix{step}_degree"):
+            select(prefixes, bound)
+    with pytest.raises(ValueError, match="requested prefix"):
+        select(prefixes[:, : step - 1])
+    for bound in (0, 4):
+        tokens, scores = select(prefixes, bound)
+        compact = select(prefixes[:, :step].contiguous(), bound)
+        torch.testing.assert_close(compact, (tokens, scores), rtol=0, atol=0)
+        assert tokens.dtype == torch.int32 and tokens[0, 0].item() == 4
+        torch.testing.assert_close(scores[0, 0].cpu(), logits[0, 1:5].cpu().log_softmax(0)[-1])
+        assert (scores[1:].cpu() == INVALID_LOGIT).all()
+
+
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
@@ -486,7 +588,6 @@ def test_unconstrained_rejects_non_positive_or_non_integer_top_k() -> None:
 def test_unconstrained_rejects_invalid_temperatures() -> None:
     logits = torch.zeros((2, 8), dtype=torch.float32)
     for temperatures in (
-        torch.empty(2, dtype=torch.float64),
         torch.empty(2, dtype=torch.float32, device="meta"),
         torch.ones((2, 1)),
         torch.ones(3),
@@ -510,226 +611,46 @@ def test_unconstrained_accepts_broadcast_temperatures() -> None:
         torch.testing.assert_close(result.logprobs, expected)
 
 
-# ---------------------------------------------------------------------------
-# Constrained Top-K wrapper: dispatch contract through a stubbed operator.
-# ---------------------------------------------------------------------------
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_constrained_topk_requires_native_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.platforms.npu.ops import xllm
 
-
-def _stub_ops(op: Any) -> ModuleType:
-    stub = ModuleType("custom_ops_lib")
-    # setattr keeps mypy strict happy: ModuleType has no static attributes.
-    setattr(stub, "rec_constrained_topk", op)
-    return stub
-
-
-def _wrapper_args(step: int, offsets1: Any, offsets2: Any) -> dict[str, Any]:
-    return {
-        "logits": torch.zeros((2, 8), dtype=torch.float32),
-        "sequence_group": torch.zeros(2, dtype=torch.int64),
-        "first_token_ids": torch.zeros(2, dtype=torch.int64),
-        "prefix1_offsets": offsets1,
-        "prefix1_values": torch.zeros(4, dtype=torch.int64),
-        "prefix1_pair_keys": torch.zeros(4, dtype=torch.int64),
-        "prefix2_value_offsets": offsets2,
-        "prefix2_values": torch.zeros(4, dtype=torch.int64),
-        "temperatures": torch.zeros(2, dtype=torch.float32),
-        "current_step": step,
-        "top_k": 4,
-    }
+    table = _table()
+    for binding in (None, SimpleNamespace(), SimpleNamespace(rec_constrained_topk=None)):
+        monkeypatch.setattr(xllm, "custom_ops", Mock(return_value=binding))
+        with pytest.raises(RuntimeError, match="custom_ops_lib"):
+            AscendConstraintBackend(table, device=torch.device("cpu"), max_top_k=2, max_rows=2)
 
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
-def test_wrapper_raises_runtime_error_without_custom_ops(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: None)
-    args = _wrapper_args(1, torch.tensor([0, 2]), torch.tensor([0]))
-    with pytest.raises(
-        RuntimeError, match=r"custom_ops_lib cannot be imported.*use the Torch implementation"
-    ):
-        rec_constrained_topk_npu(**args)
+def test_constrained_topk_native_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.platforms.npu.ops import xllm
 
+    def reference(logits: torch.Tensor, *args: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        return _fused_candidate_set_op(logits.float(), *args)
 
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_wrapper_raises_when_operator_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: ModuleType("custom_ops_lib"))
-    args = _wrapper_args(1, torch.tensor([0, 2]), torch.tensor([0]))
-    with pytest.raises(RuntimeError, match="does not export rec_constrained_topk"):
-        rec_constrained_topk_npu(**args)
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_unavailable_reason_describes_each_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: None)
-    assert _rec_topk.unavailable_reason() == "custom_ops_lib cannot be imported"
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: ModuleType("custom_ops_lib"))
-    assert _rec_topk.unavailable_reason() == "custom_ops_lib does not export rec_constrained_topk"
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: _stub_ops(Mock()))
-    assert _rec_topk.unavailable_reason() == ""
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_is_available_reflects_the_stubbed_operator(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: None)
-    assert _rec_topk.is_available() is False
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: _stub_ops(Mock()))
-    assert _rec_topk.is_available() is True
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_resolve_returns_the_operator_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
-    operation = Mock()
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: _stub_ops(operation))
-    assert _rec_topk.resolve_rec_constrained_topk_npu() is operation
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_resolve_rejects_missing_or_non_callable_operator(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: None)
-    with pytest.raises(RuntimeError, match="cannot be imported"):
-        _rec_topk.resolve_rec_constrained_topk_npu()
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: ModuleType("custom_ops_lib"))
-    with pytest.raises(RuntimeError, match="does not export rec_constrained_topk"):
-        _rec_topk.resolve_rec_constrained_topk_npu()
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: _stub_ops(object()))
-    with pytest.raises(RuntimeError, match="does not export rec_constrained_topk"):
-        _rec_topk.resolve_rec_constrained_topk_npu()
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_wrapper_resolves_step_one_degree_from_offsets(monkeypatch: pytest.MonkeyPatch) -> None:
-    operation = Mock(return_value=(torch.zeros(2, 4), torch.zeros(2, 4)))
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: _stub_ops(operation))
-    args = _wrapper_args(1, torch.tensor([0, 2, 5]), torch.tensor([0]))
-    rec_constrained_topk_npu(**args)
-    # Bound 0 means auto: the wrapper resolves and dispatches the maximum.
-    assert operation.call_args.args[11] == 3
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_wrapper_rejects_undersized_or_negative_degree_bound(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    operation = Mock()
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: _stub_ops(operation))
-    for bound in (2, -1):
-        args = _wrapper_args(1, torch.tensor([0, 2, 5]), torch.tensor([0]))
-        args["max_prefix1_degree"] = bound
-        with pytest.raises(ValueError, match="max_prefix1_degree"):
-            rec_constrained_topk_npu(**args)
-    assert operation.call_count == 0
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_resolve_degree_bound_covers_singleton_and_boundary_offsets() -> None:
-    resolve = _rec_topk._resolve_degree_bound
-    # Singleton/empty offsets derive no degrees; any explicit bound passes.
-    assert resolve(torch.zeros(1), 0, "bound") == 0
-    assert resolve(torch.zeros(0), 5, "bound") == 5
-    with pytest.raises(ValueError, match=r"must be 0 \(auto\) or at least 3"):
-        resolve(torch.tensor([0, 2, 5]), 2, "bound")
-    # An explicit bound equal to the actual maximum is kept as-is.
-    assert resolve(torch.tensor([0, 2, 5]), 3, "bound") == 3
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_wrapper_resolves_step_two_degree_from_value_offsets(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    operation = Mock(return_value=(torch.zeros(2, 4), torch.zeros(2, 4)))
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: _stub_ops(operation))
-    offsets1 = torch.tensor([0, 7, 9])  # degrees 7 and 2; step 2 must not use these.
-    args = _wrapper_args(2, offsets1, torch.tensor([0, 4]))
-    # Bound above the actual maximum (7): if step 2 wrongly recomputed it from
-    # offsets it would become 7, so asserting 9 proves the caller's bound survives.
-    args["max_prefix1_degree"] = 9
-    args["max_prefix2_degree"] = 0
-    rec_constrained_topk_npu(**args)
-    dispatched = operation.call_args.args
-    assert dispatched[11] == 9  # prefix1 bound is not reset to the derived maximum.
-    assert dispatched[12] == 4  # prefix2 auto-resolves to its own maximum.
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_wrapper_keeps_explicit_sufficient_degree_bound(monkeypatch: pytest.MonkeyPatch) -> None:
-    operation = Mock(return_value=(torch.zeros(2, 4), torch.zeros(2, 4)))
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: _stub_ops(operation))
-    args = _wrapper_args(1, torch.tensor([0, 2, 5]), torch.tensor([0]))
-    args["max_prefix1_degree"] = 9
-    rec_constrained_topk_npu(**args)
-    assert operation.call_args.args[11] == 9
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_wrapper_skips_degree_resolution_on_other_steps(monkeypatch: pytest.MonkeyPatch) -> None:
-    operation = Mock(return_value=(torch.zeros(2, 4), torch.zeros(2, 4)))
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: _stub_ops(operation))
-    offsets = torch.tensor([0, 2, 5])
-    for step in (0, 3):
-        args = _wrapper_args(step, offsets, offsets)
-        rec_constrained_topk_npu(**args)
-        # Steps outside 1/2 own their degree bounds upstream; none are resolved.
-        assert operation.call_args.args[11] == 0
-        assert operation.call_args.args[12] == 0
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_wrapper_widens_bfloat16_logits_to_float32(monkeypatch: pytest.MonkeyPatch) -> None:
-    operation = Mock(return_value=(torch.zeros(2, 4), torch.zeros(2, 4)))
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: _stub_ops(operation))
-    args = _wrapper_args(1, torch.tensor([0]), torch.tensor([0]))
-    args["logits"] = torch.zeros((2, 8), dtype=torch.bfloat16)
-    rec_constrained_topk_npu(**args)
-    assert operation.call_args.args[0].dtype == torch.float32
-    # The wrapper must not mutate the caller's tensor.
-    assert args["logits"].dtype == torch.bfloat16
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_wrapper_forwards_float16_logits_without_casting(monkeypatch: pytest.MonkeyPatch) -> None:
-    operation = Mock(return_value=(torch.zeros(2, 4), torch.zeros(2, 4)))
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: _stub_ops(operation))
-    args = _wrapper_args(1, torch.tensor([0]), torch.tensor([0]))
-    args["logits"] = torch.zeros((2, 8), dtype=torch.float16)
-    rec_constrained_topk_npu(**args)
-    assert operation.call_args.args[0].dtype == torch.float16
-    assert args["logits"].dtype == torch.float16
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-def test_wrapper_forwards_the_shared_operator_signature(monkeypatch: pytest.MonkeyPatch) -> None:
-    operation = Mock(return_value=(torch.zeros(2, 4), torch.zeros(2, 4)))
-    monkeypatch.setattr(_rec_topk, "_custom_ops", lambda: _stub_ops(operation))
-    args = _wrapper_args(1, torch.tensor([0]), torch.tensor([0]))
-    rec_constrained_topk_npu(**args)
-    dispatched = operation.call_args.args
-    assert len(dispatched) == 13
-    for index, name in enumerate(
-        (
-            "logits",
-            "sequence_group",
-            "first_token_ids",
-            "prefix1_offsets",
-            "prefix1_values",
-            "prefix1_pair_keys",
-            "prefix2_value_offsets",
-            "prefix2_values",
-            "temperatures",
-        )
-    ):
-        assert dispatched[index] is args[name], name
-    assert dispatched[9] == 1  # current_step
-    assert dispatched[10] == 4  # top_k
+    op = Mock(side_effect=reference)
+    monkeypatch.setattr(xllm, "custom_ops", lambda: SimpleNamespace(rec_constrained_topk=op))
+    table = _table()
+    backend = AscendConstraintBackend(table, device=torch.device("cpu"), max_top_k=2, max_rows=2)
+    try:
+        prefixes = torch.tensor([[11, 7, 0]], dtype=torch.int32)
+        metadata = ConstraintMetadata(prefixes, torch.ones(1), 2, 1)
+        for dtype, op_dtype in ((torch.bfloat16, torch.float32), (torch.float16, torch.float16)):
+            logits = torch.zeros(1, 512, dtype=dtype)
+            op.reset_mock()
+            backend.select_for_rows(logits, metadata, (0,))
+            op.assert_called_once()
+            args = op.call_args.args
+            assert logits.dtype == dtype
+            assert args[0].dtype == op_dtype
+            assert args[9:] == (
+                2,
+                1,
+                table.metadata.max_prefix1_degree,
+                table.metadata.max_prefix2_degree,
+            )
+    finally:
+        backend.close()

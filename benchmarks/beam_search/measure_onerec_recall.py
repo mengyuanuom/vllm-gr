@@ -89,13 +89,14 @@ def recall_gr_config(
     }
     if device == "npu":
         config.update(
-            npu_decode_execution="xllm",
             decode_graph_batch_size=max(batch_sizes),
             decode_graph_widths=[beam_width],
             prefill_graph_enabled=False,
         )
     else:
         config.update(prefill_token_buckets=buckets, prefill_kv_bound=RECALL_PREFILL_KV_BOUND)
+        if calibration_path := os.getenv("V1_RECALL_PREFIX_CALIBRATION_PATH"):
+            config["prefix_calibration_path"] = calibration_path
     return config
 
 
