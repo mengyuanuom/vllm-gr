@@ -1101,7 +1101,8 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
             for start in range(0, args.num_prompts, args.batch_size)
         ]
 
-        for group in groups[: args.warmup_requests]:
+        for index in range(args.warmup_requests):
+            group = groups[index % len(groups)]
             if not llm.reset_prefix_cache():
                 raise RuntimeError("prefix cache reset failed during warmup")
             measure_request_canonical(llm, group, params)
@@ -1457,7 +1458,12 @@ def main() -> int:
     )
     parser.add_argument("--prompt", type=Path, required=True, help="Prompt text file.")
     parser.add_argument("--num-prompts", type=int, default=100)
-    parser.add_argument("--warmup-requests", type=int, default=4)
+    parser.add_argument(
+        "--warmup-requests",
+        type=int,
+        default=4,
+        help="Run this many cold/repeat batch pairs before measurement, cycling through batches.",
+    )
     parser.add_argument(
         "--diagnostic-prompts",
         type=int,

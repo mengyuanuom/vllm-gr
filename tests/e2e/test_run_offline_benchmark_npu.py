@@ -755,6 +755,7 @@ def test_graph_execution_checks_dynamic_widths() -> None:
         ("empty-refresh", 0),
         (None, 0),
         pytest.param(None, 1, id="live-measurement-boundaries"),
+        pytest.param(None, 26, id="warmup-exceeds-measured-batches"),
     ],
 )
 def test_graph_stats_preserve_measured_window(
@@ -845,8 +846,11 @@ def test_graph_stats_preserve_measured_window(
         return
 
     assert driver.main() == 0
-    assert snapshots == ([4, 104, 108] if warmup else [0, 100, 104])
+    warmup_replays = 4 * warmup
+    assert snapshots == [warmup_replays, warmup_replays + 100, warmup_replays + 104]
+    assert llm.reset_prefix_cache.call_count == warmup + 25 + 1  # Include the diagnostic pair.
     raw = json.loads(output.read_text())
+    assert raw["warmup_requests"] == warmup
     assert raw["miss"]["e2e_ms"] == [2.0] * 25
     assert raw["hit"]["e2e_ms"] == [1.0] * 25
     engine = raw["engine_config"]
