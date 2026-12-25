@@ -31,6 +31,12 @@ class Qwen35Graphs(AscendGraphManager):
             raise ValueError("Qwen3.5 requires GDN layers and two Decode stages")
         self.prompt_len = self.buckets[0]
         self.width = self.decode_shapes[0][1]
+        # Only the fixed two-Decode graph can discard the final recurrent state.
+        self.incremental_gdn = self.width == 128 and all(
+            (layer.num_k_heads, layer.num_v_heads, layer.head_k_dim, layer.head_v_dim)
+            == (16, 32, 128, 128)
+            for layer in self.layers
+        )
         config = runner.vllm_config
         pc = config.parallel_config
         ranks = (pc.tensor_parallel_size, pc.pipeline_parallel_size)
@@ -47,7 +53,11 @@ class Qwen35Graphs(AscendGraphManager):
         self._capture_stats: dict[str, dict[str, int]] = {}
 
     def startup_plan_factors(self) -> dict[str, object]:
-        return {**super().startup_plan_factors(), "prefill_tail": self.prefill_tail}
+        return {
+            **super().startup_plan_factors(),
+            "prefill_tail": self.prefill_tail,
+            "incremental_gdn": self.incremental_gdn,
+        }
 
     def reset_session(self) -> None:
         """Release request bindings after the caller has fenced the stream."""
@@ -107,8 +117,13 @@ class Qwen35Graphs(AscendGraphManager):
             metadata.tail_layer = last.self_attn.attn.layer_name
             layers[-1] = PrefillTailLayer(last, tail)
         try:
+            if not prefill and self.incremental_gdn:
+                for layer in self.layers:
+                    layer.delta_step = step
             super()._capture(entry, metadata)
         finally:
+            for layer in self.layers:
+                layer.delta_step = None
             if tail:
                 layers[-1] = last
         if tail and entry.output.size(0) != tail:
@@ -207,6 +222,7 @@ class Qwen35Graphs(AscendGraphManager):
             step_replays=list(self.per_step),
             prefill_tail=self.prefill_tail,
             decode_mode=DECODE_MODE,
+            incremental_gdn=self.incremental_gdn,
             next_step=self.expect,
             capture_stats={stage: dict(stats) for stage, stats in self._capture_stats.items()},
         )

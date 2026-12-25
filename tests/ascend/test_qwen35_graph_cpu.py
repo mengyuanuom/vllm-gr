@@ -36,9 +36,18 @@ def _manager(
     buckets: tuple[int, ...] = (256,),
     width: int = 8,
     last: SimpleNamespace | None = None,
+    key_heads: int = 16,
 ) -> Qwen35Graphs:
     monkeypatch.setattr(prefill_graph_common, "get_default_buckets", lambda _: list(buckets))
-    layer = SimpleNamespace(state=None, parents=None)
+    layer = SimpleNamespace(
+        state=None,
+        parents=None,
+        delta_step=None,
+        num_k_heads=key_heads,
+        num_v_heads=2 * key_heads,
+        head_k_dim=128,
+        head_v_dim=128,
+    )
 
     def clear() -> None:
         layer.state = layer.parents = None
@@ -142,6 +151,39 @@ def test_retire_then_start_new_graph_session(monkeypatch: pytest.MonkeyPatch, af
     assert manager.expect == 0
     assert layer.state is manager._states[-1][0]
     assert torch.equal(manager.prefill["TND", manager.prompt_len, 0].ids, ids + 1)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "width,key_heads,enabled", [(128, 16, True), (128, 8, False), (64, 16, False)]
+)
+def test_gdn_layout_and_capture_scope(
+    monkeypatch: pytest.MonkeyPatch, width: int, key_heads: int, enabled: bool
+) -> None:
+    from vllm_gr.platforms.npu.acl_graph import AscendGraphManager
+
+    manager = _manager(monkeypatch, width=width, key_heads=key_heads)
+    assert manager.startup_plan_factors()["incremental_gdn"] is enabled
+    assert manager.status()["incremental_gdn"] is enabled
+    _entries(manager)
+    layer = manager.layers[0]
+
+    def capture(_manager: object, _entry: object, meta: BeamDecodeMetadata) -> None:
+        step = meta.decode_step
+        assert layer.delta_step == (step if enabled else None)
+        assert layer.state is manager._states[step - 1][0]
+        assert layer.parents is manager._parents[step]
+        if step == 1:
+            raise RuntimeError("interrupted capture")
+        layer.native_conv_calls = meta.native_fia_calls = 1
+        layer.state = (torch.zeros(1), torch.ones(1))
+
+    monkeypatch.setattr(AscendGraphManager, "_capture", capture)
+    first, last = (manager.decode[1, width, i] for i in range(2))
+    manager._capture(first, first.metadata)
+    assert layer.delta_step is None
+    with pytest.raises(RuntimeError, match="interrupted capture"):
+        manager._capture(last, last.metadata)
+    assert layer.delta_step is None
 
 
 def test_graph_geometry_and_cursor_guards(monkeypatch: pytest.MonkeyPatch) -> None:

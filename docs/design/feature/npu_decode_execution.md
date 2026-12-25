@@ -31,7 +31,22 @@ block table and Decode step before launching.
 For 256-wide Qwen3.5 heads, CANN FIA handles both phases. Each Decode step
 writes the new KV to the beam's suffix bank, gathers the shared prompt from
 the page table and masks other beams' suffixes. The worker reorders KV and
-GDN state using the same parent indices, including repeated parents.
+GDN history using the same parent indices, including repeated parents.
+
+For Qwen3.5-35B-A3B with one request, fixed Beam 128 and two graph Decode
+steps, [incremental GDN](../../../vllm_gr/platforms/npu/qwen35/delta_decode.py)
+keeps the shared prompt matrix `S0` read-only. Decode 1 stores the factors
+of `S1 = exp(g) * S0 + u k^T` instead of a matrix per beam. Each pair of
+value heads shares a key head. The update vector and log decay stay in
+FP32. Decode 2 reconstructs only the selected parent's head on chip and
+rounds it to BF16 before applying the next recurrence. Both steps compute
+their current output before rounding the updated state. There is no third
+Decode, so the final matrix never needs to be written back.
+
+Separate graph pools keep the prompt and first-step factors alive across
+replays. The startup plan distinguishes incremental and full-state layouts.
+Convolution still needs a private window per child. Eager execution and
+other geometries keep the CANN state gather and in-place update.
 
 ### KV reorder
 

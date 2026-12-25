@@ -51,6 +51,7 @@ def test_gdn_layout(
 
     model = SimpleNamespace(
         beam_enabled=True,
+        delta_step=None,
         key_dim=16,
         value_dim=32,
         num_v_heads=4,

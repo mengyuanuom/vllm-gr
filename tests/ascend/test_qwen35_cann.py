@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Compare native Ascend Qwen3.5 operators with independent CPU arithmetic."""
+"""Check Qwen3.5 operators against CPU arithmetic and native Ascend Decode."""
 
 from types import SimpleNamespace
 
@@ -116,3 +116,69 @@ def test_native_gdn_output_and_state(prefill: bool) -> None:
     assert result.dtype == torch.bfloat16
     torch.testing.assert_close(actual.cpu(), expected, atol=0.0015, rtol=0.03)
     torch.testing.assert_close(result.cpu().float(), state, atol=0.008, rtol=0.03)
+
+
+def test_incremental_gdn_decode_matches_cann_with_shared_parents() -> None:
+    require_npu()
+    import torch_npu
+
+    from vllm_gr.platforms.npu.runtime import is_a2_soc
+
+    if is_a2_soc(torch.npu.get_soc_version()):
+        pytest.skip("Incremental Qwen3.5 GDN requires Ascend 950")
+
+    from vllm_gr.platforms.npu.qwen35.delta_decode import delta_decode
+
+    rng = torch.Generator().manual_seed(42)
+    width, heads, dim = 128, 32, 128
+    slots = torch.arange(width, device="npu", dtype=torch.int32)
+    lengths = torch.ones_like(slots)
+
+    def inputs() -> tuple[torch.Tensor, ...]:
+        q, k = (
+            ref.normalize(torch.randn(width, heads // 2, dim, generator=rng).bfloat16())
+            for _ in range(2)
+        )
+        v = torch.randn(width, heads, dim, generator=rng).bfloat16()
+        g = -torch.nn.functional.softplus(torch.randn(width, heads, generator=rng))
+        beta = torch.randn(width, heads, generator=rng).sigmoid().bfloat16()
+        return tuple(t.to("npu") for t in (q, k, v, g, beta))
+
+    def native(
+        args: tuple[torch.Tensor, ...], bank: torch.Tensor, parents: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        q, k, v, g, beta = args
+        # CANN updates in place, so siblings need distinct writable slots.
+        state = bank.index_select(0, parents)
+        y = torch_npu.npu_recurrent_gated_delta_rule(
+            q,
+            k,
+            v,
+            state,
+            g=g,
+            beta=beta,
+            actual_seq_lengths=lengths,
+            ssm_state_indices=slots,
+            scale=dim**-0.5,
+        )
+        return y, state
+
+    prompt = (torch.randn(1, heads, dim, dim, generator=rng) * 0.125).bfloat16()
+    bank = prompt.to("npu")
+    parents = torch.zeros(width, dtype=torch.long, device="npu")
+    first = inputs()
+    expected, full = native(first, bank, parents)
+    actual, record = delta_decode(*first, bank, parents, step=0)
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=0, rtol=0)
+    assert record.prompt is bank
+    torch.testing.assert_close(bank.cpu(), prompt, atol=0, rtol=0)
+
+    saved = tuple(t.cpu() for t in record)
+    parents = torch.tensor([127, 0, 127, 57] * 32, dtype=torch.long, device="npu")
+    second = inputs()
+    expected, _ = native(second, full, parents)
+    actual, final = delta_decode(*second, record, parents, step=1)
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=0, rtol=0)
+    assert final is record
+    for tensor, original in zip(record, saved, strict=True):
+        torch.testing.assert_close(tensor.cpu(), original, atol=0, rtol=0)

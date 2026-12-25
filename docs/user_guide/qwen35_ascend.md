@@ -16,14 +16,13 @@ operators do not support Atlas A2. Check for the following native kernels
 and Python bindings.
 
 - Torch NPU must expose `npu_chunk_gated_delta_rule` for Prefill and
-  `npu_recurrent_gated_delta_rule` for Decode.
+  `npu_recurrent_gated_delta_rule` for full-state Decode.
 - The matching CANN transformer package must expose `causal_conv1d_fn` and
   `causal_conv1d_update` through `cann_ops_transformer.ops`. Check the active
   operator search path if another vendor also registers `CausalConv1d`.
 - Full attention uses CANN fused inference attention (FIA) for both Prefill
   and Decode. Worker readiness reports `fia`. Eligible Decode steps can
-  use xLLM Beam selection. The worker gathers suffix KV and GDN state
-  using the same parent indices.
+  use xLLM Beam selection. Suffix KV and GDN share Beam parent indices.
 
 This path requires no additional xLLM build targets, separate FLA package or
 vLLM-Ascend plugin. Operator availability depends on the device and runtime.
@@ -139,7 +138,17 @@ layer with output gating, bias-free QKV projection, no layer scaling and
 no attention reduce-scatter. Otherwise the graph captures the complete
 final layer.
 
-GDN keeps BF16 convolution history and recurrent state for each Beam parent.
+For fixed Beam 128 on the 35B-A3B graph path, GDN Decode uses the Triton
+runtime from the native Ascend installation. Each layer keeps one BF16
+prompt matrix per value head. The first Decode records a key, an update
+vector and a log decay per beam. The second Decode reads the selected
+parent's record and discards the terminal state. Convolution history is
+still gathered by parent. Check `incremental_gdn` in
+`get_gr_beam_graph_runtime_stats` to verify the selected path.
+
+Eager execution and other supported widths keep the CANN recurrent
+operator and private BF16 states. Both paths use CANN for GDN Prefill.
+
 The graph path uses the flat GDN projection layout and overlaps eligible
 shared experts with routed experts. The upstream router is unchanged. Set
 `VLLM_DISABLE_SHARED_EXPERTS_STREAM=1` before engine startup to serialize the

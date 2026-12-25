@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 import torch.nn.functional as F
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
@@ -13,6 +15,9 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 from vllm.model_executor.models.qwen3_5 import Qwen3_5MoeForCausalLM
 
 from .cann_conv import four_tap
+
+if TYPE_CHECKING:
+    from .delta_decode import GDNDelta
 
 
 @GemmaRMSNorm.register_oot
@@ -41,7 +46,9 @@ class AscendGDN(QwenGatedDeltaNetAttention):
 
     beam_enabled = False
     direct_prefill = False
-    state: tuple[torch.Tensor, torch.Tensor] | None = None
+    # Set only while recording a fixed three-stage graph.
+    delta_step: int | None = None
+    state: tuple[torch.Tensor, torch.Tensor | GDNDelta] | None = None
     parents: torch.Tensor | None = None
 
     def get_kv_cache_config(self, vllm_config):
@@ -83,7 +90,8 @@ class AscendGDN(QwenGatedDeltaNetAttention):
         else:
             if self.state is None:
                 raise RuntimeError("GDN decode requires a live prompt state")
-            conv, prior = (t.index_select(0, self.parents) for t in self.state)
+            conv = self.state[0].index_select(0, self.parents)
+            prior = self.state[1]
         weight = self.conv1d.weight.reshape(conv_dim, 4).t().contiguous()
         # Both new_zeros and index_select give this beam a private history.
         y, conv = four_tap(mixed, weight, conv, prefill=prefill, own_history=own_history)
@@ -104,13 +112,20 @@ class AscendGDN(QwenGatedDeltaNetAttention):
             q, k = (t.contiguous() for t in qk.chunk(2, dim=1))
         v = v.contiguous().view(n, -1, d)
         gates = dict(beta=beta.contiguous(), g=g.contiguous(), scale=d**-0.5)
-        state = prior.contiguous()
         if prefill:
             lengths = torch.full((1,), n, dtype=torch.int32, device=x.device)
             o, state = torch_npu.npu_chunk_gated_delta_rule(
-                q, k, v, initial_state=state, actual_seq_lengths=lengths, **gates
+                q, k, v, initial_state=prior, actual_seq_lengths=lengths, **gates
+            )
+        elif self.delta_step is not None:
+            from .delta_decode import delta_decode
+
+            o, state = delta_decode(
+                q, k, v, gates["g"], gates["beta"], prior, self.parents, step=self.delta_step
             )
         else:
+            # CANN updates the recurrent state in place. Siblings need private rows.
+            state = prior.index_select(0, self.parents)
             slots = torch.arange(n, dtype=torch.int32, device=x.device)
             lengths = torch.ones(n, dtype=torch.int32, device=x.device)
             o = torch_npu.npu_recurrent_gated_delta_rule(
@@ -161,7 +176,7 @@ class AscendQwen35MoeForCausalLM(Qwen3_5MoeForCausalLM):
         return super().load_weights(text)
 
     def reorder_gdn_state(self, parent_indices):
-        # Gather lazily, one layer at a time, including repeated beam parents.
+        # Each GDN layer uses the same ancestry as the suffix KV bank.
         parents = parent_indices.reshape(-1).long()
         for layer in self.gdn_layers:
             layer.parents = parents

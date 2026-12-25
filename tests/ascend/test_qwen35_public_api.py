@@ -110,6 +110,7 @@ def test_qwen35_moe_beam(graph: bool) -> None:
             (after,) = llm.collective_rpc("get_gr_beam_graph_runtime_stats")
             assert after["mode"] == "acl_graph"
             assert after["decode_mode"] == "fia"
+            assert after["incremental_gdn"] is True
             assert after["misses"] == after["fallbacks"] == 0
             assert after["next_step"] == -1
             assert after["replays"]["TND"] - before["replays"]["TND"] == 2
