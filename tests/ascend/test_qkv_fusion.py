@@ -84,11 +84,88 @@ def test_qkv_tile_boundaries() -> None:
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
+def test_a2_qkv_tile_boundaries() -> None:
+    from vllm_gr.platforms.npu.ops.qkv_kernel import _tile_rows
+
+    for soc, cores in ((220, 40), (225, 48)):
+        for rows in range(1, 5):
+            assert _tile_rows(soc, (rows - 1) * cores + 1, cores, 2048, 1024, 2) == rows
+            assert _tile_rows(soc, rows * cores, cores, 2048, 1024, 2) == rows
+        assert _tile_rows(soc, 0, cores, 2048, 1024, 2) == 0
+        assert _tile_rows(soc, 4 * cores + 1, cores, 2048, 1024, 2) == 3
+        assert _tile_rows(soc, 4097, cores, 2048, 1024, 2) == 3
+        # Two rows are worthwhile only when the final wave stays busy.
+        for waves in (4, 5, 8):
+            full = 2 * waves * cores
+            threshold = full - cores // 2
+            assert _tile_rows(soc, threshold - 1, cores, 2048, 1024, 2) == 3
+            assert _tile_rows(soc, threshold, cores, 2048, 1024, 2) == 2
+            assert _tile_rows(soc, full, cores, 2048, 1024, 2) == 2
+            assert _tile_rows(soc, full + 1, cores, 2048, 1024, 2) == 3
+        # A full last wave alone does not justify the extra setup.
+        assert _tile_rows(soc, 12 * cores, cores, 2048, 1024, 2) == 3
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_a2_grouped_qkv_boundaries() -> None:
+    from vllm_gr.platforms.npu.ops.qkv_kernel import _ASCEND_A2_TILING as policy
+
+    for cores in (40, 48):
+
+        def group(tokens: int, q: int = 2048, kv: int = 1024) -> int:
+            result: int = policy.tiles_per_program(tokens, cores, q, kv, 3)
+            return result
+
+        # The fifth wave must be at least a quarter full and fit two rows per core.
+        first = 12 * cores + 3 * cores // 4
+        assert group(first - 1) == 1
+        assert group(first) == group(14 * cores) == 7
+        assert group(14 * cores + 1) == 1
+        assert group(16 * cores) == 1
+        assert group(20 * cores) == 10
+        assert group(32 * cores) == 1
+        assert group(93 * cores) == 1
+        assert group(94 * cores) == 47
+        assert group(103 * cores) == 52
+        assert group(105 * cores) == 1
+        assert group(first, 1024, 512) == group(first, 2560, 512) == 1
+        assert policy.tiles_per_program(first, cores, 2048, 1024, 2) == 1
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_a2_qkv_tile_widths() -> None:
+    from vllm_gr.platforms.npu.ops.qkv_kernel import _tile_rows
+
+    # Narrow projections fit taller tiles. The token count still limits short inputs.
+    assert _tile_rows(220, 1, 40, 512, 256, 11) == 1
+    assert _tile_rows(220, 512, 40, 512, 256, 11) == 8
+    assert _tile_rows(220, 512, 40, 1024, 512, 5) == 4
+    # With spare FP32 capacity, keep the three-row multi-wave tile.
+    assert _tile_rows(220, 384, 40, 1024, 1024, 4) == 3
+    assert _tile_rows(220, 384, 40, 1536, 512, 4) == 3
+    assert _tile_rows(220, 384, 40, 1536, 768, 3) == 3
+    assert _tile_rows(220, 384, 40, 2048, 512, 3) == 3
+    assert _tile_rows(220, 384, 40, 2560, 512, 2) == 2
+    # Use one row when two rows would fill either budget, and keep the
+    # original loop when a single row exceeds the budget.
+    assert _tile_rows(220, 512, 40, 4096, 1024, 1) == 2
+    assert _tile_rows(220, 512, 40, 4096, 2048, 1) == 1
+    assert _tile_rows(220, 512, 40, 5120, 1024, 1) == 1
+    assert _tile_rows(220, 512, 40, 3072, 2560, 1) == 1
+    assert _tile_rows(220, 512, 40, 8192, 4096, 1) == 1
+    assert _tile_rows(220, 512, 40, 8448, 3968, 1) == 0
+    assert _tile_rows(220, 512, 40, 7936, 4352, 1) == 0
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
 def test_qkv_tile_fallback() -> None:
     from vllm_gr.platforms.npu.ops.qkv_kernel import _tile_rows
     from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
 
-    for soc in (220, 225):
+    for soc in (219, 226):
         assert _tile_rows(soc, 128, 48, 2048, 1024, 2) == 0
     # A wider projection uses all cores. Oversized rows use the original loop.
     assert _tile_rows(ASCEND_950_SOC, 128, 64, 4096, 1024, 1) == 2
@@ -111,16 +188,24 @@ def test_qkv_tile_fallback() -> None:
         (1, False, 16, 8),
         (64, False, 16, 8),
         (128, True, 16, 8),
+        (161, False, 16, 8),
         (192, True, 16, 8),
         (257, False, 16, 8),
+        (383, False, 16, 8),
         (385, True, 16, 8),
         (512, True, 16, 8),
         (513, False, 16, 8),
         (514, False, 16, 8),
         (640, False, 16, 8),
         (1473, False, 16, 8),
+        (4096, False, 16, 8),
         (4097, True, 16, 8),
+        (513, False, 16, 4),
+        (384, True, 12, 4),
+        (513, True, 8, 4),
         (1025, False, 4, 2),
+        (513, True, 24, 8),
+        (513, False, 32, 16),
         (2049, True, 3, 1),
         (65, False, 64, 16),
         (1, False, 64, 32),
