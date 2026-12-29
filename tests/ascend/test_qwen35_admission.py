@@ -473,50 +473,32 @@ def test_qwen35_requires_eager_without_a_graph_plan() -> None:
         AscendGRPlatform().check_and_update_gr_config(config)
 
 
-def test_qwen35_rejects_width_overrides() -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "widths,candidates",
+    [(None, None), ((4, 16, 8), (4, 4, 4)), ((20, 8, 16), (20, 4, 4))],
+)
+def test_qwen35_eager_request(
+    widths: tuple[int, ...] | None, candidates: tuple[int, ...] | None
+) -> None:
     config = _dense_config()
     gr = GRConfig.from_vllm_config(config)
-    plan = replace(gr.deployment, beam_width=(4,), candidate_width=(4,))
-    replace(gr, deployment=plan, beam_max_width=4, beam_candidate_width=4).write_to_vllm_config(
-        config
-    )
-    params = SimpleNamespace(
-        beam_width=4,
-        candidate_width=None,
-        dynamic_beam_widths=[4],
-        per_parent_beam_widths=None,
-        max_tokens=1,
-        temperature=1.0,
-    )
-    request = SimpleNamespace(items=(object(),), beam_params=params)
-    platform = AscendGRPlatform()
-    platform.validate_gr_request(config, request)
-    params.dynamic_beam_widths = [2]
-    with pytest.raises(GRDeviceRequestError, match="fixed Beam"):
-        platform.validate_gr_request(config, request)
-    params.dynamic_beam_widths = [4]
-    params.candidate_width = 2
-    with pytest.raises(GRDeviceRequestError, match="fixed Beam"):
-        platform.validate_gr_request(config, request)
-
-
-def test_qwen35_eager_request() -> None:
-    config = _dense_config()
+    if widths:
+        gr = GRConfig(
+            beam_max_decode_steps=len(widths),
+            deployment=DeploymentOptions(
+                beam_batch_sizes=(1,), beam_width=widths, candidate_width=candidates
+            ),
+        )
+        gr.write_to_vllm_config(config)
     platform = AscendGRPlatform()
     platform.check_and_update_gr_config(config)
     params = SimpleNamespace(
-        beam_width=128,
+        beam_width=gr.beam_max_width,
         temperature=1.0,
-        dynamic_beam_widths=None,
-        per_parent_beam_widths=None,
-        candidate_width=128,
-        max_tokens=GRConfig.from_vllm_config(config).beam_max_decode_steps,
+        dynamic_beam_widths=widths,
+        per_parent_beam_widths=candidates,
+        candidate_width=None if candidates else gr.beam_max_width,
+        max_tokens=gr.beam_max_decode_steps,
     )
     request = SimpleNamespace(items=(object(),), beam_params=params)
     platform.validate_gr_request(config, request)
-    params.dynamic_beam_widths = (4, 16, 8)
-    params.per_parent_beam_widths = (4, 16, 8)
-    params.beam_width = 16
-    params.candidate_width = 16
-    with pytest.raises(GRDeviceRequestError, match="fixed Beam"):
-        platform.validate_gr_request(config, request)

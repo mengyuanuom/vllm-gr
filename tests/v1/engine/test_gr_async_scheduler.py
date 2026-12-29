@@ -353,13 +353,12 @@ def test_session_gdn_checks_temperature_before_registration(invalid: float, vali
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize("steps,widths", [(1, (2,)), (3, (4, 2, 4))])
-def test_session_gdn_checks_published_widths_before_registration(steps, widths):
-    scheduler = _hybrid_scheduler(moe=False, device="npu", max_steps=steps)
-    request = make_batch_request(steps)
+def test_session_gdn_checks_published_prefill_widths_before_registration():
+    scheduler = _hybrid_scheduler(moe=False, device="npu")
+    request = make_batch_request(1)
     replace = msgspec.structs.replace
     for params, returns in (
-        (replace(request.beam_params, dynamic_beam_widths=widths), widths[-1]),
+        (replace(request.beam_params, dynamic_beam_widths=(2,)), 2),
         (replace(request.beam_params, candidate_width=2), 4),
     ):
         invalid = replace(
@@ -373,6 +372,38 @@ def test_session_gdn_checks_published_widths_before_registration(steps, widths):
         assert not getattr(scheduler, "_gr_v1_request_sessions", {})
 
     assert add_gr_session(scheduler, request).request is request
+
+
+@pytest.mark.l1
+def test_session_gdn_checks_sid_capacity_before_registration():
+    from dataclasses import replace
+
+    from tests.helpers.gr_config import table_constraint
+    from vllm_gr.config.models import ConstraintBackendKind, DeploymentOptions
+
+    scheduler = _hybrid_scheduler(moe=False, device="npu", max_steps=3)
+    config = scheduler.vllm_config
+    widths, candidates = (4, 16, 8), (4, 4, 4)
+    constraint = table_constraint(max_top_k=4)
+    assert constraint.table is not None
+    table = replace(constraint.table, backend=ConstraintBackendKind.PLATFORM)
+    GRConfig(
+        beam_max_decode_steps=3,
+        beam_graph_enabled=False,
+        constraint=replace(constraint, table=table),
+        deployment=DeploymentOptions(
+            beam_batch_sizes=(1,), beam_width=widths, candidate_width=candidates
+        ),
+    ).write_to_vllm_config(config)
+    request = make_batch_request()
+    update = msgspec.structs.replace
+    params = update(request.beam_params, beam_width=16, dynamic_beam_widths=widths)
+    invalid = update(params, per_parent_beam_widths=(4, 8, 4))
+    with pytest.raises(GRAdmissionError, match="candidate_width=8 exceeds constraint_table"):
+        add_gr_session(scheduler, update(request, beam_params=invalid))
+    assert not scheduler._gr_v1_sessions and not getattr(scheduler, "_gr_v1_request_sessions", {})
+    valid = update(request, beam_params=update(params, per_parent_beam_widths=candidates))
+    assert add_gr_session(scheduler, valid).request is valid
 
 
 @pytest.mark.l1

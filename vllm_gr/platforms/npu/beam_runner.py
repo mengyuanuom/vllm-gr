@@ -45,6 +45,7 @@ from .ops.xllm_beam import (
     supports_xllm_beam,
 )
 from .qwen35.config import MAX_DELTA_DECODE_STEPS
+from .qwen35.projection import Qwen35WindowProjection, use_fp32_head
 
 if TYPE_CHECKING:
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
@@ -71,6 +72,9 @@ def beam_capacity(gr, scheduler) -> tuple[int, int]:
 
 def prepare_constraint_backend(runner, backend, *, stage_lm_head: bool) -> None:
     """Prepare compact data and projection only for the selected plan."""
+    if use_fp32_head(getattr(runner, "vllm_config", None)):
+        backend.prepare_stage_vocab(True)
+        return
     backend.prepare_stage_vocab(stage_lm_head)
     if stage_lm_head and backend.stage_vocab is not None:
         backend.refresh_stage_projection(runner.get_model())
@@ -106,6 +110,8 @@ class AscendBeamExecution:
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
         self.stage_lm_head = bool(options.get("stage_lm_head"))
+        self._fp32_head = use_fp32_head(getattr(runner, "vllm_config", None))
+        self._window: Qwen35WindowProjection | None = None
         model = getattr(runner, "model", None)
         self._reorder_gdn = getattr(model, "reorder_gdn_state", None)
         self._clear_gdn = getattr(model, "clear_gdn_state", None)
@@ -241,6 +247,12 @@ class AscendBeamExecution:
                     raise ValueError("GR Prefill requires session_init")
                 if self.constraint_backend is not None:
                     self._active_version, self._active_backend = self.constraint_backend.acquire()
+                if self._fp32_head:
+                    self._window = Qwen35WindowProjection(
+                        self.runner.get_model(),
+                        self.runner.vllm_config.model_config.get_vocab_size(),
+                        self._active_backend,
+                    )
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
                 self._prepare_session_inputs(metadata, view)
                 cached_tokens = metadata.user_kv_cached_tokens
@@ -342,6 +354,8 @@ class AscendBeamExecution:
         return self._decode_block_table
 
     def _projection(self, stage_index):
+        if self._window is not None:
+            return self._window.compute_logits
         if not self.stage_lm_head:
             return None
         projection = (
@@ -465,7 +479,9 @@ class AscendBeamExecution:
                 prefixes[:, : metadata.stage_index].copy_(
                     self.beams.sequences.reshape(view.num_execution_rows, -1).to(torch.int32)
                 )
-            candidates = self._active_backend.select_for_rows(
+            selector: Qwen35WindowProjection | AscendConstraintBackend
+            selector = self._window if self._window is not None else self._active_backend
+            candidates = selector.select_for_rows(
                 logits.contiguous(),
                 ConstraintMetadata(
                     prefixes, temperatures, metadata.stage_index, view.candidate_top_k
@@ -632,6 +648,7 @@ class AscendBeamExecution:
         self._decode_block_table = None
         self.trie_ids = ()
         version, self._active_version = self._active_version, None
+        self._window = None
         self._active_backend = None
         if version is not None:
             assert self.constraint_backend is not None

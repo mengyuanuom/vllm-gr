@@ -11,13 +11,15 @@ from dataclasses import replace
 import torch
 
 from vllm_gr.config import GRConfig, resolve_candidate_width
-from vllm_gr.config.beam_widths import stage_candidate_width
 from vllm_gr.config.models import ConstraintBackendKind, runtime_constraint_table
-from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.interface import GRPlatform
-from vllm_gr.v1.beam.admission import validate_fp32_temperature, validate_session_gdn_request
+from vllm_gr.v1.beam.admission import (
+    validate_candidate_capacity,
+    validate_fp32_temperature,
+    validate_session_gdn_request,
+)
 
-from .admission import candidate_capacity, validate_unconstrained_steps
+from .admission import validate_unconstrained_steps
 from .platform import AscendPlatform, require_v2_model_runner
 from .qwen35 import config as qwen35_config
 from .runtime import check_runtime
@@ -110,45 +112,14 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
         gr = GRConfig.from_vllm_config(config)
         if qwen35_config.is_qwen35_hybrid(config):
             validate_session_gdn_request(config, gr, request)
+        else:
+            validate_candidate_capacity(gr, request.beam_params)
         params = request.beam_params
-        widths = params.per_parent_beam_widths
-        if (
-            widths is None
-            and params.dynamic_beam_widths is None
-            and params.candidate_width not in (None, params.beam_width)
-        ):
-            raise GRDeviceRequestError(
-                "For fixed-width Prefill, candidate_width must equal beam_width"
-            )
         table = runtime_constraint_table(gr)
         constrained = table is not None and table.enabled
         if not constrained:
             validate_unconstrained_steps(gr, params.max_tokens)
         validate_fp32_temperature(params.temperature, self.device_type)
-        capacity = candidate_capacity(gr)
-        retained = params.dynamic_beam_widths or (params.beam_width,) * (
-            len(widths) if widths else 1
-        )
-        for stage, width in enumerate(retained):
-            k = stage_candidate_width(width, params.candidate_width, widths, stage)
-            if k > capacity:
-                raise GRDeviceRequestError(
-                    f"Stage {stage} candidate_width={k} exceeds Beam workspace capacity {capacity}"
-                )
-        if not constrained:
-            return
-        assert table is not None
-        if widths is None:
-            widths = (
-                (params.candidate_width,)
-                if params.candidate_width is not None
-                else params.dynamic_beam_widths or (params.beam_width,)
-            )
-        assert table.max_top_k is not None
-        if max(widths) > table.max_top_k:
-            raise GRDeviceRequestError(
-                f"candidate_width={max(widths)} exceeds constraint_table.max_top_k={table.max_top_k}"
-            )
 
     def get_hybrid_beam_execution_mode(self, config, model_spec):
         if not qwen35_config.is_qwen35_hybrid(config) or not qwen35_config.supports_dense(

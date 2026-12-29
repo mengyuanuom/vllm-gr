@@ -265,7 +265,8 @@ class AscendModelRunner:
         """Allocate one admitted-capacity scratch before native memory profiling."""
         if self.device.type != "npu" or gr.beam_max_width is None:
             return
-        from .admission import candidate_capacity
+        from vllm_gr.v1.beam.admission import candidate_capacity
+
         from .ops.beam_kernel import BeamAdvanceWorkspace
         from .ops.candidate_topk import CandidateWorkspace
 

@@ -108,7 +108,3 @@ def validate_deployment(config, gr: GRConfig) -> None:
         raise ValueError("Qwen3.5 Beam does not support gr.user_kv")
     if not config.model_config.enforce_eager:
         raise ValueError("Qwen3.5 on Ascend requires enforce_eager=True")
-    if gr.constraint is not None and gr.constraint.table is not None:
-        raise ValueError("Qwen3.5 supports only full-vocabulary search")
-    if len(set(plan.beam_width or ())) > 1 or len(set(plan.candidate_width or ())) > 1:
-        raise ValueError("Qwen3.5 requires fixed Beam and candidate widths")

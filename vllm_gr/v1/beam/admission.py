@@ -25,7 +25,7 @@ from vllm_gr.platforms.errors import GRDeviceRequestError, UnsupportedBackendErr
 if TYPE_CHECKING:
     from vllm_gr.models.beam_model_spec import BeamModelSpec
     from vllm_gr.platforms.interface import GRPlatform
-    from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+    from vllm_gr.v1.beam.batch_contracts import BeamBatchParams, BeamBatchRequest
 
 BeamExecutionMode = Literal["default", "prefill_only", "hybrid_decode"]
 GDNStateOwner = Literal["native", "session"]
@@ -199,14 +199,56 @@ def validate_session_gdn_request(config: Any, gr: GRConfig, request: BeamBatchRe
         raise GRDeviceRequestError("Session GDN supports one prompt per request")
     params = request.beam_params
     widths = params.dynamic_beam_widths or (params.beam_width,) * params.max_tokens
-    expected_k = resolve_candidate_width(gr)
-    if params.beam_width != gr.beam_max_width or any(
-        w != gr.beam_max_width
-        or stage_candidate_width(w, params.candidate_width, params.per_parent_beam_widths, i)
-        != expected_k
-        for i, w in enumerate(widths)
+    if params.beam_width != gr.beam_max_width:
+        raise GRDeviceRequestError("Session GDN requires the deployed Beam width")
+    if gr.beam_max_decode_steps == 1 and (
+        widths[0] != gr.beam_max_width
+        or stage_candidate_width(
+            widths[0], params.candidate_width, params.per_parent_beam_widths, 0
+        )
+        != resolve_candidate_width(gr)
     ):
-        raise GRDeviceRequestError("Session GDN requires fixed Beam and candidate widths")
+        raise GRDeviceRequestError("Prefill requires fixed Beam and candidate widths")
+    validate_candidate_capacity(gr, params)
+
+
+def validate_candidate_capacity(gr: GRConfig, params: BeamBatchParams) -> None:
+    """Bound candidate workspaces and SID lookups independently of retained widths."""
+    per_parent = params.per_parent_beam_widths
+    if (
+        per_parent is None
+        and params.dynamic_beam_widths is None
+        and params.candidate_width not in (None, params.beam_width)
+    ):
+        raise GRDeviceRequestError("For fixed-width Prefill, candidate_width must equal beam_width")
+    table = runtime_constraint_table(gr)
+    capacity = candidate_capacity(gr)
+    retained = params.dynamic_beam_widths or (params.beam_width,) * (
+        len(per_parent) if per_parent else 1
+    )
+    for stage, width in enumerate(retained):
+        k = stage_candidate_width(width, params.candidate_width, per_parent, stage)
+        if k > capacity:
+            raise GRDeviceRequestError(
+                f"Stage {stage} candidate_width={k} exceeds Beam workspace capacity {capacity}"
+            )
+    if table is not None and table.enabled:
+        # The table bounds the requested K before the workspace clamps it to survivors.
+        requested = per_parent or (
+            (params.candidate_width,) if params.candidate_width is not None else retained
+        )
+        assert table.max_top_k is not None
+        peak = max(requested)
+        if peak > table.max_top_k:
+            raise GRDeviceRequestError(
+                f"candidate_width={peak} exceeds constraint_table.max_top_k={table.max_top_k}"
+            )
+
+
+def candidate_capacity(gr: GRConfig) -> int:
+    """The number of columns allocated for each Beam row."""
+    assert gr.beam_max_width is not None
+    return max(gr.beam_max_width, resolve_candidate_width(gr))
 
 
 def validate_fp32_temperature(temperature: float, device_type: str | None) -> None:
