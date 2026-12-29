@@ -19,8 +19,7 @@ def require_npu(*, allow_module_level: bool = False) -> None:
 def require_ascend_950() -> None:
     """Require the Ascend 950 kernels on a supported device."""
     require_npu()
-    from vllm_gr.platforms.npu.runtime import check_device, is_a2_soc
+    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
 
-    check_device()
-    if is_a2_soc(torch.npu.get_soc_version()):
+    if torch.npu.get_soc_version() != ASCEND_950_SOC:
         pytest.skip("This kernel requires Ascend 950")

@@ -15,7 +15,7 @@ from vllm_gr.config.beam_widths import stage_candidate_width
 from vllm_gr.config.models import ConstraintBackendKind, runtime_constraint_table
 from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.interface import GRPlatform
-from vllm_gr.v1.beam.admission import validate_fp32_temperature
+from vllm_gr.v1.beam.admission import validate_fp32_temperature, validate_session_gdn_request
 
 from .admission import candidate_capacity, validate_unconstrained_steps
 from .platform import AscendPlatform, require_v2_model_runner
@@ -109,7 +109,7 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
             return  # Deployment capacity is validated by resolve_options.
         gr = GRConfig.from_vllm_config(config)
         if qwen35_config.is_qwen35_hybrid(config):
-            qwen35_config.validate_request(config, gr, request)
+            validate_session_gdn_request(config, gr, request)
         params = request.beam_params
         widths = params.per_parent_beam_widths
         if (
@@ -157,7 +157,8 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
             return None
         qwen35_config.validate_runtime(config, self.device_type, self.get_gr_worker_cls())
         self.check_and_update_gr_config(config)
-        return "prefill_only"
+        gr = GRConfig.from_vllm_config(config)
+        return "prefill_only" if gr.beam_max_decode_steps == 1 else "hybrid_decode"
 
     def get_beam_limits(self, config):
         heads, size = self.beam_kv_geometry(config)
@@ -167,7 +168,8 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
             runner_generation="v2",
             retain_candidate_widths=True,
             gdn_state_owner="session" if hybrid else "native",
-            requires_fixed_prefill_widths=hybrid,
+            requires_fixed_prefill_widths=hybrid
+            and GRConfig.from_vllm_config(config).beam_max_decode_steps == 1,
             requires_fp32_temperature=True,
             max_decode_rows=config.scheduler_config.max_num_batched_tokens,
             local_kv_heads=heads,

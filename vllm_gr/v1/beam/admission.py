@@ -25,7 +25,7 @@ from vllm_gr.platforms.errors import GRDeviceRequestError, UnsupportedBackendErr
 if TYPE_CHECKING:
     from vllm_gr.models.beam_model_spec import BeamModelSpec
     from vllm_gr.platforms.interface import GRPlatform
-    from vllm_gr.v1.beam.batch_contracts import BeamBatchParams, BeamBatchRequest
+    from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
 
 BeamExecutionMode = Literal["default", "prefill_only", "hybrid_decode"]
 GDNStateOwner = Literal["native", "session"]
@@ -193,18 +193,20 @@ def decode_budget_error(
     return None
 
 
-def validate_fixed_prefill_widths(gr: GRConfig, params: BeamBatchParams) -> None:
-    """Check the widths actually used by Prefill, including request overrides."""
-    width = (params.dynamic_beam_widths or (params.beam_width,))[0]
-    candidates = stage_candidate_width(
-        width, params.candidate_width, params.per_parent_beam_widths, 0
-    )
-    if (
-        params.beam_width != gr.beam_max_width
-        or width != gr.beam_max_width
-        or candidates != resolve_candidate_width(gr)
+def validate_session_gdn_request(config: Any, gr: GRConfig, request: BeamBatchRequest) -> None:
+    """Apply the session-owned Beam plan even without a local platform plugin."""
+    if len(request.items) != 1:
+        raise GRDeviceRequestError("Session GDN supports one prompt per request")
+    params = request.beam_params
+    widths = params.dynamic_beam_widths or (params.beam_width,) * params.max_tokens
+    expected_k = resolve_candidate_width(gr)
+    if params.beam_width != gr.beam_max_width or any(
+        w != gr.beam_max_width
+        or stage_candidate_width(w, params.candidate_width, params.per_parent_beam_widths, i)
+        != expected_k
+        for i, w in enumerate(widths)
     ):
-        raise GRDeviceRequestError("Prefill requires fixed Beam and candidate widths")
+        raise GRDeviceRequestError("Session GDN requires fixed Beam and candidate widths")
 
 
 def validate_fp32_temperature(temperature: float, device_type: str | None) -> None:

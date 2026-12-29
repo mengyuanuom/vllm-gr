@@ -84,9 +84,7 @@ def _dense_config(*, wrapper: bool = True) -> SimpleNamespace:
         model.multimodal_config = None
         model.is_multimodal_model = False
     GRConfig(
-        beam_max_width=128,
-        beam_max_decode_steps=1,
-        deployment=DeploymentOptions(beam_batch_sizes=(1,)),
+        beam_max_width=128, deployment=DeploymentOptions(beam_batch_sizes=(1,))
     ).write_to_vllm_config(config)
     return config
 
@@ -105,9 +103,9 @@ def test_dense_08b_admission(wrapper: bool) -> None:
     platform = AscendGRPlatform()
     platform.check_and_update_gr_config(config)
     limits = beam_limits(config, platform=platform)
-    assert limits.execution_mode == "prefill_only"
+    assert limits.execution_mode == "hybrid_decode"
     assert limits.gdn_state_owner == "session"
-    assert limits.requires_fixed_prefill_widths and limits.requires_fp32_temperature
+    assert not limits.requires_fixed_prefill_widths and limits.requires_fp32_temperature
     assert (limits.local_kv_heads, limits.head_size) == (2, 256)
 
 
@@ -201,14 +199,15 @@ def test_runner_registers_the_checkpoint_type(monkeypatch: pytest.MonkeyPatch, s
         runner.load_model()
     register.assert_not_called()
     config.cache_config.mamba_ssm_cache_dtype = "bfloat16"
-    conv = SimpleNamespace(causal_conv1d_fn=Mock())
+    conv = SimpleNamespace(causal_conv1d_fn=Mock(), causal_conv1d_update=Mock())
     modules = {"cann_ops_transformer.ops": conv}
     monkeypatch.setattr("vllm_gr.platforms.npu.qwen35.config.import_module", modules.__getitem__)
-    with monkeypatch.context() as missing:
-        missing.delattr(conv, "causal_conv1d_fn")
-        with pytest.raises(RuntimeError, match="causal_conv1d_fn"):
-            runner.load_model()
-        register.assert_not_called()
+    for name in ("causal_conv1d_fn", "causal_conv1d_update"):
+        with monkeypatch.context() as missing:
+            missing.delattr(conv, name)
+            with pytest.raises(RuntimeError, match=name):
+                runner.load_model()
+            register.assert_not_called()
     with pytest.raises(RuntimeError, match="stop before weight loading"):
         runner.load_model()
     register.assert_called_once_with("qwen3_5")
@@ -223,7 +222,7 @@ def test_prefill_state_is_profiled_once(monkeypatch: pytest.MonkeyPatch) -> None
     config.compilation_config = CompilationConfig(mode=CompilationMode.NONE)
     runner = AscendModelRunner(config, torch.device("cpu"))
     gr = GRConfig.from_vllm_config(config)
-    runner.beam_execution = AscendBeamExecution(runner, gr, {})
+    runner.beam_execution = AscendBeamExecution(runner, replace(gr, beam_max_decode_steps=1), {})
     assert runner.beam_execution.suffix_memory_bytes() == 0
     events: list[str] = []
     runner.model = Mock(clear_gdn_state=lambda: events.append("release"))
@@ -244,9 +243,10 @@ def test_eager_gdn_stats_count_executed_layers() -> None:
     assert not before["any_graph_captured"]
     for layer in (first, second):
         layer.native_conv_calls += 3
+    first.delta_calls = 2
     after = runner.gr_graph_status()
-    assert before["eager_gdn_stats"] == {"gdn_layers": 2, "native_conv_calls": 2}
-    assert after["eager_gdn_stats"] == {"gdn_layers": 2, "native_conv_calls": 8}
+    assert before["eager_gdn_stats"] == {"gdn_layers": 2, "native_conv_calls": 2, "delta_calls": 0}
+    assert after["eager_gdn_stats"] == {"gdn_layers": 2, "native_conv_calls": 8, "delta_calls": 2}
     config.model_config.hf_config.model_type = "qwen3_moe"
     assert "eager_gdn_stats" not in runner.gr_graph_status()
 
@@ -292,9 +292,9 @@ def test_session_gdn_rechecks_published_limits(monkeypatch: pytest.MonkeyPatch) 
         verify_hybrid_beam_limits(config)
     config.model_config.hf_text_config.head_dim = 256
     for field, value in (
-        ("execution_mode", "hybrid_decode"),
+        ("execution_mode", "prefill_only"),
         ("gdn_state_owner", "native"),
-        ("requires_fixed_prefill_widths", False),
+        ("requires_fixed_prefill_widths", True),
         ("requires_fp32_temperature", False),
     ):
         config.additional_config["vllm_gr_limits"] = {**snapshot, field: value}
@@ -401,7 +401,7 @@ def test_uniform_text_is_unchanged() -> None:
 def test_ascend_decode_backends_by_head_size() -> None:
     from vllm_gr.platforms.npu.attention import AscendAttentionBackend, AscendAttentionImpl
 
-    modes = {128: "xllm", 256: None}
+    modes = {128: "xllm", 256: "fia"}
     assert set(AscendAttentionBackend.get_supported_head_sizes()) == set(modes)
     for dim, mode in modes.items():
         assert AscendAttentionImpl(4, dim, dim**-0.5, 2).decode_mode == mode
@@ -514,10 +514,9 @@ def test_qwen35_eager_request() -> None:
     )
     request = SimpleNamespace(items=(object(),), beam_params=params)
     platform.validate_gr_request(config, request)
-    params.max_tokens = 2
-    with pytest.raises(GRDeviceRequestError, match="one generated token"):
+    params.dynamic_beam_widths = (4, 16, 8)
+    params.per_parent_beam_widths = (4, 16, 8)
+    params.beam_width = 16
+    params.candidate_width = 16
+    with pytest.raises(GRDeviceRequestError, match="fixed Beam"):
         platform.validate_gr_request(config, request)
-    gr = GRConfig.from_vllm_config(config)
-    replace(gr, beam_max_decode_steps=2).write_to_vllm_config(config)
-    with pytest.raises(ValueError, match="one generated token"):
-        platform.check_and_update_gr_config(config)

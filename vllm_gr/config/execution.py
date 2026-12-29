@@ -76,12 +76,15 @@ def _validate_hybrid_config(config: Any, limits: BeamLimits) -> None:
     if mode is ConstraintMode.TABLE:
         if gr.beam_max_decode_steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS:
             raise ValueError("Hybrid Beam constraint tables require max_decode_steps=3")
-    elif limits.requires_fixed_prefill_widths and mode in (None, ConstraintMode.NONE):
-        if gr.beam_candidate_width not in (None, gr.beam_max_width):
+    elif limits.gdn_state_owner == "session" and mode in (None, ConstraintMode.NONE):
+        if limits.requires_fixed_prefill_widths and gr.beam_candidate_width not in (
+            None,
+            gr.beam_max_width,
+        ):
             raise ValueError("Prefill requires beam_candidate_width to equal beam_max_width")
     elif mode is not ConstraintMode.NONE:
         raise ValueError("Hybrid Beam requires constraint_mode='none' or 'table'")
-    if deployment.beam_width is None and not limits.requires_fixed_prefill_widths:
+    if deployment.beam_width is None and limits.gdn_state_owner == "native":
         raise ValueError("Hybrid Beam requires gr.beam_width and gr.candidate_width")
     if deployment.prefix_policy != "off":
         raise ValueError("Hybrid Beam does not support prefix caching with prefix_policy")

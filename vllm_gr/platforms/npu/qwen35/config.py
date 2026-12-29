@@ -11,8 +11,10 @@ import torch
 
 from vllm_gr.config import GRConfig
 from vllm_gr.models.beam_model_spec import BeamModelSpec, FullAttentionLayerSpec, GDNLayerSpec
-from vllm_gr.platforms.errors import GRDeviceRequestError
-from vllm_gr.v1.beam.admission import validate_fixed_prefill_widths
+
+# The terminal step consumes the first transition without producing a new state.
+MAX_DELTA_DECODE_STEPS = 2
+
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -72,16 +74,14 @@ def validate_state_dtypes(config: VllmConfig) -> None:
 
 
 def require_operator_bindings() -> None:
-    """Check the native convolution before loading the model."""
-    error = (
-        "Qwen3.5 requires cann_ops_transformer.ops.causal_conv1d_fn. Check the CANN installation."
-    )
+    """Check both convolution bindings before loading the model."""
     try:
-        binding = getattr(import_module("cann_ops_transformer.ops"), "causal_conv1d_fn", None)
+        ops = import_module("cann_ops_transformer.ops")
     except (ImportError, OSError) as exc:
-        raise RuntimeError(error) from exc
-    if not callable(binding):
-        raise RuntimeError(error)
+        raise RuntimeError("Qwen3.5 requires cann_ops_transformer.ops") from exc
+    for name in ("causal_conv1d_fn", "causal_conv1d_update"):
+        if not callable(getattr(ops, name, None)):
+            raise RuntimeError(f"Qwen3.5 requires cann_ops_transformer.ops.{name}")
 
 
 def validate_runtime(config: VllmConfig, device_type: str, worker_cls: str) -> None:
@@ -108,17 +108,7 @@ def validate_deployment(config, gr: GRConfig) -> None:
         raise ValueError("Qwen3.5 Beam does not support gr.user_kv")
     if not config.model_config.enforce_eager:
         raise ValueError("Qwen3.5 on Ascend requires enforce_eager=True")
-    if gr.beam_max_decode_steps != 1:
-        raise ValueError("Qwen3.5 Prefill admits one generated token")
     if gr.constraint is not None and gr.constraint.table is not None:
         raise ValueError("Qwen3.5 supports only full-vocabulary search")
     if len(set(plan.beam_width or ())) > 1 or len(set(plan.candidate_width or ())) > 1:
         raise ValueError("Qwen3.5 requires fixed Beam and candidate widths")
-
-
-def validate_request(config, gr: GRConfig, request) -> None:
-    if len(request.items) != 1:
-        raise GRDeviceRequestError("Qwen3.5 Beam supports one prompt per request")
-    if request.beam_params.max_tokens != 1:
-        raise GRDeviceRequestError("Qwen3.5 Prefill admits one generated token")
-    validate_fixed_prefill_widths(gr, request.beam_params)

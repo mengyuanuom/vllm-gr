@@ -798,9 +798,9 @@ def test_public_sid_stage_vocab_enables_native_selection(
     assert not native.resolve_options(config, model=model)["stage_lm_head"]
 
 
-@pytest.mark.parametrize("head_size, mode", [(128, "xllm"), (256, None)])  # type: ignore[misc]
+@pytest.mark.parametrize("head_size, mode", [(128, "xllm"), (256, "fia")])  # type: ignore[misc]
 def test_native_decode_mode_readiness(
-    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, head_size: int, mode: str | None
+    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, head_size: int, mode: str
 ) -> None:
     from tests.helpers.worker_readiness import config, worker_with_attention
     from vllm_gr import platforms

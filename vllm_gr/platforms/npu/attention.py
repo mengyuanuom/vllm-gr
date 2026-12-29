@@ -47,6 +47,8 @@ class BeamDecodeMetadata(AttentionMetadata):
     slot_mapping: None = None
     step_tensor: torch.Tensor | None = None
     beam_slots: torch.Tensor | None = None
+    # Single-prompt FIA consumes a host length to slice the paged KV prefix.
+    fixed_prefix: int | None = None
 
 
 def create_causal_mask(device: torch.device) -> torch.Tensor:
@@ -98,8 +100,8 @@ class AscendMetadataBuilder(AttentionMetadataBuilder[AscendAttentionMetadata]):
 
 @register_backend("ASCEND_EAGER")
 class AscendAttentionBackend(AttentionBackend):
-    # None reports Prefill-only support in the worker readiness response.
-    decode_modes = {128: "xllm", qwen35_attention.GQA_HEAD_DIM: None}
+    # A new head size must explicitly select a supported Decode implementation.
+    decode_modes = {128: "xllm", qwen35_attention.GQA_HEAD_DIM: qwen35_attention.DECODE_MODE}
 
     @staticmethod
     def get_name() -> str:
@@ -173,7 +175,7 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
     ) -> torch.Tensor:
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("Ascend V2 does not support quantized attention outputs")
-        if self.head_size == qwen35_attention.GQA_HEAD_DIM:
+        if self.decode_mode == qwen35_attention.DECODE_MODE:
             result = qwen35_attention.full_attention(
                 layer, query, key, value, kv_cache, attn_metadata, self.scale
             )

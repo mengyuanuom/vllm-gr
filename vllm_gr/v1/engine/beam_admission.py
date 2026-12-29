@@ -16,10 +16,10 @@ from vllm_gr.v1.beam.admission import (
     BeamLimits,
     beam_limits,
     validate_beam_batch,
-    validate_fixed_prefill_widths,
     validate_gr_batch_size,
     validate_gr_device_config,
     validate_gr_generation_budget,
+    validate_session_gdn_request,
 )
 from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchParams,
@@ -68,9 +68,11 @@ def _validate_hybrid_request(
         raise ValueError(f"Hybrid Beam requires beam_width={gr_config.beam_max_width}")
     widths = params.dynamic_beam_widths
     per_parent = params.per_parent_beam_widths
-    if limits.requires_fixed_prefill_widths:
-        validate_fixed_prefill_widths(gr_config, params)
-    elif limits.execution_mode == "prefill_only" and (widths is not None or per_parent is not None):
+    if (
+        limits.execution_mode == "prefill_only"
+        and not limits.requires_fixed_prefill_widths
+        and (widths is not None or per_parent is not None)
+    ):
         raise ValueError("Prefill-only Beam requires fixed beam_width and candidate_width")
 
     candidate_width = params.candidate_width
@@ -114,6 +116,8 @@ def validate_gr_request(
         _validate_dynamic_candidate_widths(gr_config, request.beam_params)
         limits = beam_limits(config)
         if limits.execution_mode in ("prefill_only", "hybrid_decode"):
+            if limits.gdn_state_owner == "session":
+                validate_session_gdn_request(config, gr_config, request)
             _validate_hybrid_request(request, gr_config, limits)
         validate_beam_batch(request, limits)
 

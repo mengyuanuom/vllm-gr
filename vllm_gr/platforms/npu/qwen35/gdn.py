@@ -75,3 +75,17 @@ def gdn_prefill(q, k, v, g, beta):
         outputs.append((out * dim**-0.5).to(v.dtype))
     output = torch.cat(outputs) if len(outputs) > 1 else outputs[0]
     return output, state.transpose(1, 2).contiguous().unsqueeze(0).to(v.dtype)
+
+
+def gdn_decode(q, k, v, g, beta, prior, parents):
+    """Advance private [beam,H,V,K] states, including repeated parents."""
+    # BF16 sigmoid can round to 1, outside CANN RecurrentGatedDeltaRule's
+    # open interval. Keep the raw gates and round only at the state boundary.
+    state = prior.index_select(0, parents).float()
+    state.mul_(g.exp()[..., None, None])
+    key = k.float().unsqueeze(-2)
+    residual = v.float() - (state * key).sum(-1)
+    update = residual * beta.float().unsqueeze(-1)
+    state.addcmul_(update.unsqueeze(-1), key)
+    out = (state * q.float().unsqueeze(-2)).sum(-1) * q.size(-1) ** -0.5
+    return out.to(v.dtype), state.to(prior.dtype)

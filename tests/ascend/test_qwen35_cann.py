@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from tests.ascend import qwen35_gdn_reference as ref
-from tests.helpers.npu import require_npu
+from tests.helpers.npu import require_ascend_950, require_npu
 
 pytestmark = [pytest.mark.l2, pytest.mark.npu_test]
 
@@ -150,7 +150,8 @@ def test_gemma_norm_uneven_partitions_use_native_mean(rows: int, width: int, see
     torch.testing.assert_close(actual_skip, total.bfloat16(), atol=0, rtol=0)
 
 
-def test_native_causal_conv_and_history() -> None:
+@pytest.mark.parametrize("prefill", [True, False])  # type: ignore[misc]
+def test_native_causal_conv_and_history(prefill: bool) -> None:
     require_npu()
     from vllm_gr.platforms.npu.qwen35.cann_conv import four_tap
     from vllm_gr.platforms.npu.soc import supports_qwen35_dense
@@ -161,13 +162,19 @@ def test_native_causal_conv_and_history() -> None:
     rng = torch.Generator().manual_seed(135)
     channels = 2048
     weight = (torch.randn(4, channels, generator=rng) * 0.25).bfloat16()
-    x = torch.randn(128, channels, generator=rng).bfloat16()
-    past = torch.zeros(1, 3, channels, dtype=torch.bfloat16)
+    if prefill:
+        x = torch.randn(128, channels, generator=rng).bfloat16()
+        past = torch.zeros(1, 3, channels, dtype=torch.bfloat16)
+    else:
+        x = torch.randn(4, channels, generator=rng).bfloat16()
+        bank = torch.randn(2, 3, channels, generator=rng).bfloat16()
+        past = bank[[1, 0, 1, 0]]
     expected, history = ref.four_tap(x, weight, past)
     device_past = past.to("npu")
-    actual, updated = four_tap(x.to("npu"), weight.to("npu"), device_past)
-    assert updated.data_ptr() != device_past.data_ptr()
-    assert torch.equal(device_past.cpu(), past)
+    actual, updated = four_tap(
+        x.to("npu"), weight.to("npu"), device_past, prefill=prefill, own_history=True
+    )
+    assert updated.data_ptr() == device_past.data_ptr()
     torch.testing.assert_close(actual.cpu(), expected, atol=0.008, rtol=0.02)
     torch.testing.assert_close(updated.cpu(), history, atol=0, rtol=0)
 
@@ -208,6 +215,7 @@ def test_dense_gdn_prefill_layer() -> None:
         norm.weight.copy_(gamma)
     layer = SimpleNamespace(
         beam_enabled=True,
+        parents=None,
         key_dim=width,
         value_dim=width,
         num_v_heads=heads,
@@ -252,36 +260,44 @@ def test_dense_gdn_prefill_layer() -> None:
         torch.testing.assert_close(actual.cpu(), expected, atol=0.035, rtol=0.03)
 
 
-def test_native_gdn_decode_output_and_state() -> None:
+def test_gdn_decode_raw_gates() -> None:
     require_npu()
-    import torch_npu
+    from vllm_gr.platforms.npu.qwen35.gdn import gdn_decode
 
     rng = torch.Generator().manual_seed(351)
-    rows, heads, dim = 4, 8, 128
+    rows, heads, dim = 4, 16, 128
     q, k = (
-        ref.normalize(torch.randn(rows, heads // 2, dim, generator=rng).bfloat16())
-        for _ in range(2)
+        ref.normalize(torch.randn(rows, heads, dim, generator=rng).bfloat16()) for _ in range(2)
     )
     v = torch.randn(rows, heads, dim, generator=rng).bfloat16()
     beta = torch.randn(rows, heads, generator=rng).sigmoid().bfloat16()
     g = -torch.rand(rows, heads, generator=rng) * 0.25
-    args = (q.to("npu"), k.to("npu"), v.to("npu"))
-    scale = dim**-0.5
-    # Gather duplicate beam parents into independent state slots before in-place updates.
+    beta[0, 3], beta[1], g[2] = 1, 0, -10
     bank = (torch.randn(2, heads, dim, dim, generator=rng) * 0.125).bfloat16()
-    initial = bank[[1, 0, 1, 0]]
-    expected, state = ref.recurrent(q, k, v, g, beta, initial)
-    result = initial.to("npu")
-    actual = torch_npu.npu_recurrent_gated_delta_rule(
-        *args,
-        result,
-        beta=beta.to("npu"),
-        g=g.to("npu"),
-        actual_seq_lengths=torch.ones(rows, device="npu", dtype=torch.int32),
-        ssm_state_indices=torch.arange(rows, device="npu", dtype=torch.int32),
-        scale=scale,
+    parents = torch.tensor([1, 0, 1, 0])
+    expected, state = ref.recurrent(q, k, v.float(), g, beta, bank[parents])
+    source = bank.to("npu")
+    actual, result = gdn_decode(
+        *(x.to("npu") for x in (q, k, v, g, beta)), source, parents.to("npu")
     )
-    # Check both the emitted activations and the state consumed by the next decode.
-    assert result.dtype == torch.bfloat16
-    torch.testing.assert_close(actual.cpu(), expected, atol=0.0015, rtol=0.03)
-    torch.testing.assert_close(result.cpu().float(), state, atol=0.008, rtol=0.03)
+    assert torch.equal(source.cpu(), bank)
+    for got, target in ((actual, expected), (result, state)):
+        assert got.dtype == torch.bfloat16
+        torch.testing.assert_close(got.cpu().float(), target, atol=1e-5, rtol=0.004)
+
+
+def test_incremental_gdn_dispatch() -> None:
+    require_ascend_950()
+    from vllm_gr.platforms.npu.ops.gdn_kernel import delta_decode
+    from vllm_gr.platforms.npu.qwen35.model import _select_delta_decode
+
+    config = SimpleNamespace(
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_num_key_heads=16,
+        linear_num_value_heads=16,
+    )
+    soc = torch.npu.get_soc_version()
+    assert _select_delta_decode(config, torch.bfloat16, soc) is delta_decode
+    config.linear_key_head_dim = config.linear_value_head_dim = 256
+    assert _select_delta_decode(config, torch.bfloat16, soc) is None

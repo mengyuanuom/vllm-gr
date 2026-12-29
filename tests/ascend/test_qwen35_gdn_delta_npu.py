@@ -40,16 +40,26 @@ def _native(inputs: tuple[torch.Tensor, ...], state: torch.Tensor) -> torch.Tens
     )
 
 
+def _parents(width: int, children: int) -> list[int]:
+    # Include both end points and repeated parents before the descending sweep.
+    order = [width - 1 - i % width for i in range(children)]
+    order[:4] = [width - 1, 0, width - 1, 57 % width]
+    return order
+
+
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "order",
+    "width,order",
     [
-        pytest.param([i for i in range(4) for _ in range(4)], id="grouped"),
-        pytest.param([3, 0, 2, 1] * 4, id="interleaved"),
-        pytest.param([2**32 + 1, 1, 3 - 2**32, 3, -1, 4, 0], id="bounds-scalar"),
-        pytest.param([2**32 + 1, 1, 3 - 2**32, 3, -1, 4, 0, 3] * 2, id="bounds-tiled"),
+        pytest.param(4, [i for i in range(4) for _ in range(4)], id="grouped"),
+        pytest.param(4, [3, 0, 2, 1] * 4, id="interleaved"),
+        pytest.param(4, [2**32 + 1, 1, 3 - 2**32, 3, -1, 4, 0], id="bounds-scalar"),
+        pytest.param(4, [2**32 + 1, 1, 3 - 2**32, 3, -1, 4, 0, 3] * 2, id="bounds-tiled"),
+        pytest.param(4, _parents(4, 16), id="expand"),
+        pytest.param(128, _parents(128, 128), id="fixed-128"),
+        pytest.param(5, _parents(5, 4), id="shrink"),
     ],
 )
-def test_dense_gdn_replays_private_parent_states(order: list[int]) -> None:
+def test_dense_gdn_replays_private_parent_states(width: int, order: list[int]) -> None:
     require_ascend_950()
 
     from vllm_gr.platforms.npu.ops.gdn_kernel import delta_decode
@@ -57,20 +67,21 @@ def test_dense_gdn_replays_private_parent_states(order: list[int]) -> None:
     rng = torch.Generator().manual_seed(42)
     prompt = (torch.randn(1, 16, 128, 128, generator=rng) * 0.125).bfloat16()
     shared = prompt.to("npu")
-    first = _inputs(4, rng)
-    # CANN writes a full, private BF16 matrix for each of the four D1 beams.
-    full = shared.repeat(4, 1, 1, 1)
+    first = _inputs(width, rng)
+    # CANN writes a full, private BF16 matrix for each D1 beam.
+    full = shared.repeat(width, 1, 1, 1)
     expected = _native(first, full)
-    roots = torch.zeros(4, dtype=torch.long, device=shared.device)
+    roots = torch.zeros(width, dtype=torch.long, device=shared.device)
     actual, record = delta_decode(*first, shared, roots, step=0)
     torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=0, rtol=0)
-    assert record.prompt is shared and record.update.shape == (4, 16, 128)
+    assert record.prompt is shared and record.update.shape == (width, 16, 128)
     assert torch.equal(shared.cpu(), prompt)
     saved = tuple(t.cpu() for t in record)
 
     # Invalid int64 indices must route to row zero even when their low bits
     # select a valid sibling. Exercise the scalar and eight-beam tile paths.
-    children = torch.stack([full[i if 0 <= i < len(full) else 0] for i in order])
+    safe_rows = [i if 0 <= i < width else 0 for i in order]
+    children = full.index_select(0, torch.tensor(safe_rows, device=shared.device))
     parents = torch.tensor(order, device=shared.device, dtype=torch.long)
     second = _inputs(len(order), rng)
     target = _native(second, children)

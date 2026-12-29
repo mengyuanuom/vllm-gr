@@ -307,7 +307,7 @@ def test_session_gdn_scheduler_matches_worker_with_reordered_layers():
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
-        ("beam_max_decode_steps", 2, "one generated token|max_decode_steps=1"),
+        ("beam_max_decode_steps", 2, "differs from the published limits"),
         ("beam_worker_decision", False, "worker_decision=True"),
         ("beam_candidate_width", 2, "beam_candidate_width"),
         ("enforce_eager", False, "enforce_eager=True"),
@@ -353,12 +353,13 @@ def test_session_gdn_checks_temperature_before_registration(invalid: float, vali
 
 
 @pytest.mark.l1
-def test_session_gdn_checks_published_prefill_widths_before_registration():
-    scheduler = _hybrid_scheduler(moe=False, device="npu")
-    request = make_batch_request(1)
+@pytest.mark.parametrize("steps,widths", [(1, (2,)), (3, (4, 2, 4))])
+def test_session_gdn_checks_published_widths_before_registration(steps, widths):
+    scheduler = _hybrid_scheduler(moe=False, device="npu", max_steps=steps)
+    request = make_batch_request(steps)
     replace = msgspec.structs.replace
     for params, returns in (
-        (replace(request.beam_params, dynamic_beam_widths=(2,)), 2),
+        (replace(request.beam_params, dynamic_beam_widths=widths), widths[-1]),
         (replace(request.beam_params, candidate_width=2), 4),
     ):
         invalid = replace(

@@ -44,6 +44,7 @@ from .ops.xllm_beam import (
     select_xllm_beams,
     supports_xllm_beam,
 )
+from .qwen35.config import MAX_DELTA_DECODE_STEPS
 
 if TYPE_CHECKING:
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
@@ -185,10 +186,33 @@ class AscendBeamExecution:
         if not linear:
             return 2 * rows * kv * model.dtype.itemsize
 
-        if steps:
-            raise ValueError("Qwen3.5 Prefill admits one generation stage")
-        # The measured peak includes the prompt state through candidate selection.
-        return 0
+        if not steps:
+            # The measured peak includes the prompt state through candidate selection.
+            return 0
+        rows = min(rows, self.gr_config.beam_max_width)
+        graph = getattr(self.runner, "graph_manager", None)
+        if getattr(graph, "owns_gdn_state", False):
+            # Graph allocation already includes live GDN and KV. Only reorder scratch remains.
+            return rows * kv * model.dtype.itemsize
+        keys = hf.linear_num_key_heads * hf.linear_key_head_dim
+        values = hf.linear_num_value_heads * hf.linear_value_head_dim
+        conv = (hf.linear_conv_kernel_dim - 1) * (2 * keys + values)
+        recurrent = values * hf.linear_key_head_dim
+        size = model.dtype.itemsize
+        # Budget the longest admitted request, not just the first Decode.
+        decoder = getattr(self.runner, "model", None)
+        if steps > MAX_DELTA_DECODE_STEPS or getattr(decoder, "delta_decode", None) is None:
+            return 2 * rows * (kv + linear * (conv + recurrent)) * size
+
+        # D1 keeps one shared prompt plus K, FP32 update and log decay. D2
+        # reuses that record. A one-row contiguous K can retain the QK storage.
+        key_bytes = max(rows, 2) * keys * size
+        factors = rows * (values + hf.linear_num_value_heads) * torch.float32.itemsize
+        state_bytes = linear * (recurrent * size + key_bytes + factors)
+        # The current layer updates its private gather destination in place.
+        conv_bytes = (linear + 1) * rows * conv * size
+        kv_bytes = (2 if steps > 1 else 1) * rows * kv * size
+        return kv_bytes + conv_bytes + state_bytes
 
     def execute(self, frame):
         if self._failed:
@@ -379,7 +403,7 @@ class AscendBeamExecution:
         if (
             not metadata.is_last_stage
             and view.output_width == width
-            and not use_xllm
+            and (not use_xllm or self._reorder_gdn is not None)
             and self._suffix_scratch is None
         ):
             self._suffix_scratch = self.suffix.new_scratch()
@@ -393,6 +417,7 @@ class AscendBeamExecution:
             self._prefix_lens,
             self.suffix.caches,
             step,
+            fixed_prefix=view.num_prompt_tokens_by_request[0] if batch == 1 else None,
         )
         tokens = self.beams.latest_token_ids.reshape(-1).contiguous()
         positions = self._decode_positions[step]
@@ -492,6 +517,14 @@ class AscendBeamExecution:
         output = GRModelRunnerOutput.logical(view.request_ids)
         if metadata.is_last_stage:
             return self._terminal(metadata, view, output)
+        if self._reorder_gdn is not None:
+            # Use the same safe parent rows for GDN and KV, including invalid xLLM slots.
+            parents = decision.parent_indices.masked_fill(~self.beams.valid_mask, 0)
+            self._reorder_gdn(
+                parents, step=metadata.stage_index, decode_steps=metadata.beam_params.max_tokens - 1
+            )
+            # Omit grouped in-place copies for 256-wide KV.
+            decision = BeamDecision(self.beams, parents)
         if metadata.kind is GRStageKind.DECODE:
             assert metadata.decode_step is not None
             self._reorder_suffix(view, decision, metadata.decode_step)

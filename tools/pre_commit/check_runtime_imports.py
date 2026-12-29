@@ -30,6 +30,7 @@ TRITON_KERNELS = {
     "platforms/npu/ops/gdn_kernel.py",
     "platforms/npu/ops/qkv_kernel.py",
     "platforms/npu/ops/gemma_norm.py",
+    "platforms/npu/qwen35/gqa_pack.py",
     "v1/attention/backends/beam_prefix_kernels.py",
     "v1/attention/backends/beam_short_suffix.py",
     "v1/attention/backends/beam_short_suffix_fa2.py",

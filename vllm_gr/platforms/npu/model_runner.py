@@ -427,6 +427,7 @@ class AscendModelRunner:
             status["eager_gdn_stats"] = {
                 "gdn_layers": len(layers),
                 "native_conv_calls": sum(getattr(m, "native_conv_calls", 0) for m in layers),
+                "delta_calls": sum(getattr(m, "delta_calls", 0) for m in layers),
             }
         return {
             "full_dispatches": 0,

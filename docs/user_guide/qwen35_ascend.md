@@ -22,7 +22,7 @@ from vllm_gr.sampling_params import BeamSearchParams
 
 gr = dict(
     beam_only=True, worker_decision=True, beam_batch_sizes=[1],
-    beam_width=[4], candidate_width=[4], max_decode_steps=1,
+    beam_width=[4, 4, 4], candidate_width=[4, 4, 4], max_decode_steps=3,
     constraint_mode="none", prefill_graph_enabled=False, beam_graph_enabled=False,
 )
 with GRLLM(
@@ -33,6 +33,11 @@ with GRLLM(
     language_model_only=True, attention_config={"backend": "CUSTOM"},
     distributed_executor_backend="uni", block_size=128,
 ) as llm:
-    params = BeamSearchParams(beam_width=4, max_tokens=1, temperature=0., ignore_eos=True)
+    params = BeamSearchParams(beam_width=4, max_tokens=3, temperature=0., ignore_eos=True)
     result = llm.beam_search([{"prompt_token_ids": [1000] * 10240}], params)
 ```
+
+The first Decode stores per-beam updates to a shared GDN prompt state.
+The next Decode consumes parent indices without materializing one full recurrent
+matrix per child. Longer eager requests update a private state per beam in FP32,
+then store it in BF16. This also handles sigmoid values rounded to one.
