@@ -111,13 +111,15 @@ def _run(graph: bool) -> None:
         assert after["decode_mode"] == "fia"
         (shape,) = after["prefill_shapes"]
         assert tuple(shape) == ("TND", len(prompt) + 1, 0)
+        prefill = after["capture_stats"]["prefill"]
+        assert prefill["gdn_layers"] == 18
+        assert prefill["z_overlap_calls"] == prefill["layout_calls"] > 0
+        assert prefill["native_conv_calls"] + prefill["direct_conv_calls"] > 0
         for stage in ("prefill", "decode0", "decode1"):
             calls = after["capture_stats"][stage]
-            assert calls["gdn_layers"] == 18
             assert calls["native_fia_calls"] > 0
-            if stage == "prefill":
-                assert calls["native_conv_calls"] > 0
-                assert calls["delta_calls"] == calls["conv_scratch_calls"] == 0
+            if stage != "prefill":
+                assert calls["direct_conv_calls"] > 0
 
 
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])  # type: ignore[misc]

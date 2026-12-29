@@ -56,10 +56,9 @@ Each of the four selected parents can produce four children.
 
 Graph mode requires a single exact TND prompt bucket, three generation stages
 and the configured beam and candidate widths at every stage. Include the optional begin token in the
-prompt length. Capture each Decode at its actual input width. Both fixed and
-dynamic schedules use native convolution. For incremental GDN, the second
-Decode gathers parent histories into a writable buffer sized for its children.
-The final selection requires no extra graph.
+prompt length. Capture each Decode at its actual input width. Varying schedules
+use the native convolution with per-stage scratch. Fixed widths 4, 20 and 128
+use the compact four-tap convolution. The final selection requires no extra graph.
 For a schedule of 16, 32 and 256, only 16 and 32 count toward the Decode
 token budget. The prompt must also fit in the budget.
 

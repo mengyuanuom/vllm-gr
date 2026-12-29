@@ -120,10 +120,10 @@ def check_dispatch(before: dict[str, Any], after: dict[str, Any], *, graph: bool
         assert len(after["step_replays"]) == 2
         for stage in ("decode0", "decode1"):
             calls = after["capture_stats"][stage]
+            direct = calls["direct_conv_calls"]
             native = calls["native_conv_calls"]
-            assert native > 0
-            assert calls["delta_calls"] == native
-            assert calls["conv_scratch_calls"] == (native if stage == "decode1" else 0)
+            assert bool(direct) != bool(native)
+            assert calls["delta_calls"] == direct + native
         return
 
     assert after["mode"] == "eager" and not after["any_graph_captured"]

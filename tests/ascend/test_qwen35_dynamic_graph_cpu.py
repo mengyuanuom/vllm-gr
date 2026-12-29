@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from tests.ascend.test_qwen35_admission import _dense_config, _graph_plan, _request
-from tests.ascend.test_qwen35_graph_cpu import _manager, _prompt
+from tests.ascend.test_qwen35_graph_cpu import _layer, _manager, _prompt
 from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.npu.qwen35.config import validate_deployment
 from vllm_gr.v1.beam.admission import validate_session_gdn_request
@@ -75,12 +75,17 @@ def test_dense_dynamic_capture_and_replay(
 ) -> None:
     first, second, final = widths
     manager = _manager(
-        monkeypatch, (128,), incremental=True, plan=_graph_plan(widths, candidates), budget=192
+        monkeypatch,
+        (128,),
+        incremental=True,
+        gdn_layers=(_layer(),),
+        plan=_graph_plan(widths, candidates),
+        budget=192,
     )
     layer = manager.layers[0]
     assert manager.capture_startup()
     status = manager.status()
-    assert status["dynamic_beam"]
+    assert status["dynamic_beam"] and not manager.compact_conv
     assert status["decode_shapes"] == [(1, first), (1, second)]
     assert status["decode_input_widths"] == [first, second]
     for step, width in enumerate((first, second)):

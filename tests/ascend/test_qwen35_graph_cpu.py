@@ -46,18 +46,7 @@ def _manager(
     monkeypatch.setattr(torch, "npu", Mock(), raising=False)
     monkeypatch.setattr(AscendGraphManager, "_capture", _record)
     if not gdn_layers:
-        gdn_layers = (
-            SimpleNamespace(
-                state=None,
-                parents=None,
-                delta_step=None,
-                key_dim=2048,
-                value_dim=2048,
-                native_conv_calls=0,
-                conv_scratch_calls=0,
-                prefill_z=object() if incremental else None,
-            ),
-        )
+        gdn_layers = (_layer(incremental=incremental, direct=False),)
 
     def clear() -> None:
         for layer in gdn_layers:
@@ -247,7 +236,7 @@ def test_gdn_layout_and_capture_scope(
     manager = _manager(monkeypatch, width=width, incremental=enabled)
     assert manager.startup_plan_factors()["incremental_gdn"] is enabled
     assert manager.status()["incremental_gdn"] is enabled
-    assert manager.startup_plan_factors()["terminal_conv_scratch"] is enabled
+    assert manager.startup_plan_factors()["prefill_z_overlap"] is enabled
     layer = manager.layers[0]
 
     def interrupt(
@@ -368,31 +357,182 @@ def test_prefill_fia_and_paged_prompt_slots(monkeypatch: pytest.MonkeyPatch) -> 
     torch.testing.assert_close(cache.flatten(1, 2)[:, slots], torch.stack([k, v]))
 
 
-def test_fixed_incremental_parent_bounds_and_scratch(monkeypatch: pytest.MonkeyPatch) -> None:
-    manager = _manager(monkeypatch, width=4, incremental=True)
+def _layer(*, incremental: bool = True, direct: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(
+        state=None,
+        parents=None,
+        delta_step=None,
+        prefill_z=object() if incremental else None,
+        direct_prefill=direct,
+        key_dim=2048,
+        value_dim=2048,
+        native_conv_calls=0,
+        conv_scratch_calls=0,
+        direct_conv_calls=0,
+        delta_calls=0,
+        terminal_conv_scratch=None,
+        conv_prompt=None,
+    )
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "width,variant",
+    [
+        (1, "width"),
+        (64, "width"),
+        (4, "supported"),
+        (20, "supported"),
+        (128, "supported"),
+        (128, "full_state"),
+        (128, "indirect"),
+    ],
+)
+def test_compact_conv_plan(monkeypatch: pytest.MonkeyPatch, width: int, variant: str) -> None:
+    layers = (_layer(), _layer())
+    layers[1].direct_prefill = variant != "indirect"
+    manager = _manager(
+        monkeypatch, width=width, incremental=variant != "full_state", gdn_layers=layers
+    )
+    plan = manager.startup_plan_factors()
+    assert plan["compact_conv"] is (variant == "supported")
+    assert plan["terminal_conv_scratch"] is (variant not in ("supported", "full_state"))
+    if variant in ("supported", "width"):
+        layers[1].value_dim = 4096
+        other = _manager(monkeypatch, width=width, incremental=True, gdn_layers=layers)
+        assert not other.compact_conv and other.startup_plan_factors()["terminal_conv_scratch"]
+
+
+def _compact_capture(monkeypatch: pytest.MonkeyPatch, fault: str = "") -> Qwen35Graphs:
+    """Use real startup and teardown, replacing only the device graph recording."""
+    layers = (_layer(), _layer())
+    manager = _manager(monkeypatch, (128,), width=128, incremental=True, gdn_layers=layers)
+    runner = manager.runner
+
+    def record(
+        _manager: object,
+        entry: PrefillGraph | DecodeGraph,
+        meta: AscendAttentionMetadata | BeamDecodeMetadata,
+    ) -> None:
+        nonlocal fault
+        entry.graph = Mock()
+        entry.output = torch.empty(entry.ids.numel(), 1)
+        meta.native_fia_calls = 1
+        for i, layer in enumerate(layers):
+            if not isinstance(meta, BeamDecodeMetadata):
+                layer.native_conv_calls += 1
+                assert layer.terminal_conv_scratch is layer.conv_prompt is None
+                layer.state = (torch.empty(1, 3, 6144, dtype=torch.bfloat16), object())
+                continue
+            step = meta.decode_step
+            assert layer.delta_step == step and layer.parents is manager._parents[step]
+            assert layer.state is manager._states[step - 1][i]
+            assert layer.conv_prompt is manager._states[-1][i][0]
+            assert layer.terminal_conv_scratch is manager._terminal_conv_scratch is None
+            layer.delta_calls += 1
+            if fault != "missing direct" and not (fault == "partial D2" and step == 1 and i == 1):
+                layer.direct_conv_calls += 1
+            if step == 0:
+                # A contiguous slice can still pin a larger backing allocation.
+                rows = 129 if fault == "oversized" else 128
+                token = torch.empty(rows, 6144, dtype=torch.bfloat16)[:128]
+                layer.state = (token, object())
+                layer.raw_record = weakref.ref(token)
+            else:
+                assert layer.state[0] is layer.raw_record()
+                if fault == "interrupt" and i == 1:
+                    fault = ""
+                    runner.synchronize.side_effect = RuntimeError("fence failed")
+                    raise RuntimeError("interrupted D2")
+                if fault != "terminal state":
+                    layer.state = None
+
+    monkeypatch.setattr(AscendGraphManager, "_capture", record)
+    return manager
+
+
+def test_compact_conv_replay_and_session_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _compact_capture(monkeypatch)
     assert manager.capture_startup()
-    prefill = _prompt(manager)
-    layer = manager.layers[0]
-    assert layer.terminal_conv_scratch is None
-    assert manager._terminal_conv_scratch is not None
-    scratch = weakref.ref(manager._terminal_conv_scratch)
-    ids = torch.arange(manager.prompt_len)
-    manager.replay(ids, ids, prefill)
-    inputs = torch.arange(4)
-    for step, valid in enumerate((torch.zeros_like(inputs), torch.tensor([3, 0, 3, 0]))):
-        entry = manager.decode[1, 4, step]
-        calls = entry.graph.replay.call_count
-        for bad in (-1, 1 if step == 0 else 4):
-            layer.parents = valid.clone()
-            layer.parents[-1] = bad
-            with pytest.raises((IndexError, RuntimeError)):
-                manager.replay(inputs, inputs, entry.metadata)
-            assert manager.expect == step and entry.graph.replay.call_count == calls
-        layer.parents = valid
-        manager.replay(inputs, inputs, entry.metadata)
-        assert torch.equal(manager._parents[step], valid)
-    assert manager.expect == -1 and layer.state is layer.parents is None
-    manager.reset_session()
-    assert scratch() is not None
+    rows = manager._parent_rows
+    assert rows is not None and torch.equal(rows, torch.arange(128))
+    assert manager._terminal_conv_scratch is None
+    assert manager._states[1] == (None, None)
+    stats = manager.status()["capture_stats"]
+    assert stats["prefill"]["conv_scratch_calls"] == 0
+    assert stats["prefill"]["native_conv_calls"] == 2
+    assert stats["prefill"]["direct_conv_calls"] == 0
+    assert stats["decode0"]["conv_record_bytes"] == 2 * 128 * 6144 * 2
+    for stage in ("decode0", "decode1"):
+        counts = stats[stage]
+        assert counts.get("conv_scratch_bytes", 0) == 0
+        assert counts["native_conv_calls"] == counts["conv_scratch_calls"] == 0
+        assert counts["direct_conv_calls"] == counts["delta_calls"] == counts["gdn_layers"] == 2
+
+    ids = torch.arange(128)
+    prefill = AscendAttentionMetadata((0, 128), (128,), torch.zeros(1, 1, dtype=torch.int32), ids)
+    for parents in (ids.flip(0), (ids % 2) * 127):
+        manager.replay(ids, ids, prefill)
+        for step, valid in enumerate((torch.zeros_like(ids), parents)):
+            entry = manager.decode[1, 128, step]
+            calls = entry.graph.replay.call_count
+            for bad in (-1, 1 if step == 0 else 128):
+                manager.layers[0].parents = valid.clone()
+                manager.layers[0].parents[-1] = bad
+                with pytest.raises((IndexError, RuntimeError)):
+                    manager.replay(ids, ids, entry.metadata)
+                assert manager.expect == step and entry.graph.replay.call_count == calls
+            for layer in manager.layers:
+                layer.parents = valid
+            manager.replay(ids, ids, entry.metadata)
+            assert torch.equal(manager._parents[step], valid)
+            for i, layer in enumerate(manager.layers):
+                assert layer.state is manager._states[step][i]
+                assert layer.parents is layer.terminal_conv_scratch is layer.conv_prompt is None
+        manager.reset_session()
+        assert manager._parent_rows is rows and manager._terminal_conv_scratch is None
+        assert all(layer.raw_record() is not None for layer in manager.layers)
+    assert manager.per_step == [2, 2]
     manager.close()
-    assert scratch() is manager._parent_rows is None
+    assert manager._terminal_conv_scratch is manager._parent_rows is None
+    assert all(layer.raw_record() is None for layer in manager.layers)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("fault", "match"),
+    [
+        ("missing direct", "direct convolution"),
+        ("partial D2", "direct convolution"),
+        ("oversized", "convolution record"),
+        ("terminal state", "terminal"),
+    ],
+)
+def test_compact_conv_rejects_invalid_capture(
+    monkeypatch: pytest.MonkeyPatch, fault: str, match: str
+) -> None:
+    manager = _compact_capture(monkeypatch, fault)
+    with pytest.raises(RuntimeError, match=match):
+        manager.capture_startup()
+    assert not manager.captured and not manager._states and not manager._capture_stats
+    assert manager._terminal_conv_scratch is manager._parent_rows is None
+
+
+def test_compact_conv_failed_fence_keeps_storage_until_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _compact_capture(monkeypatch, "interrupt")
+    with pytest.raises(RuntimeError, match="interrupted D2") as error:
+        manager.capture_startup()
+    assert "fence failed" in str(error.value.__notes__)
+    assert not manager.captured and not manager.status()["capture_stats"]
+    rows = manager._parent_rows
+    assert rows is not None and manager._terminal_conv_scratch is None
+    assert 0 in manager._states and 1 not in manager._states
+    for layer in manager.layers:
+        assert layer.raw_record() is not None
+        assert layer.delta_step is layer.terminal_conv_scratch is layer.conv_prompt is None
+    manager.runner.synchronize.side_effect = None
+    assert manager.capture_startup()
+    assert manager._terminal_conv_scratch is None
+    assert manager._parent_rows is not None and manager._parent_rows is not rows
+    manager.close()
+    assert manager._terminal_conv_scratch is manager._parent_rows is None

@@ -11,9 +11,18 @@ from ..attention import BeamDecodeMetadata
 from ..beam_state import PackedSuffixKV
 from .attention import DECODE_MODE
 from .config import MAX_DELTA_DECODE_STEPS, graph_input_widths, graph_widths
-from .conv_layout import DENSE_PLANE_DIM
+from .conv_layout import COMPACT_CONV_WIDTHS, DENSE_PLANE_DIM
 
 _PREFILL = -1
+
+
+def _use_dense_conv(width, layers):
+    """Limit the compact convolution path to validated Dense Beam shapes."""
+    return width in COMPACT_CONV_WIDTHS and all(
+        getattr(layer, "direct_prefill", False)
+        and layer.key_dim == layer.value_dim == DENSE_PLANE_DIM
+        for layer in layers
+    )
 
 
 class Qwen35Graphs(AscendGraphManager):
@@ -49,6 +58,12 @@ class Qwen35Graphs(AscendGraphManager):
         self.prompt_len = self.buckets[0]
         self.width = max(widths)
         self.incremental_gdn = model.delta_decode is not None
+        self.compact_conv = (
+            self.incremental_gdn
+            and not self.dynamic_beam
+            and _use_dense_conv(self.width, self.layers)
+        )
+        self.prefill_z_overlap = all(layer.prefill_z is not None for layer in self.layers)
         pc = config.parallel_config
         ranks = (pc.tensor_parallel_size, pc.pipeline_parallel_size)
         if ranks != (1, 1) or config.quant_config is not None:
@@ -70,7 +85,9 @@ class Qwen35Graphs(AscendGraphManager):
             "decode_input_widths": self.input_widths,
             "dynamic_beam": self.dynamic_beam,
             "incremental_gdn": self.incremental_gdn,
-            "terminal_conv_scratch": self.incremental_gdn,
+            "terminal_conv_scratch": self.incremental_gdn and not self.compact_conv,
+            "compact_conv": self.compact_conv,
+            "prefill_z_overlap": self.prefill_z_overlap,
         }
 
     def reset_session(self) -> None:
@@ -115,18 +132,22 @@ class Qwen35Graphs(AscendGraphManager):
         def counts():
             return {
                 "delta_calls": sum(getattr(m, "delta_calls", 0) for m in self.layers),
+                "z_overlap_calls": sum(getattr(m, "z_overlap_calls", 0) for m in self.layers),
                 "native_conv_calls": sum(getattr(m, "native_conv_calls", 0) for m in self.layers),
                 "conv_scratch_calls": sum(getattr(m, "conv_scratch_calls", 0) for m in self.layers),
+                "direct_conv_calls": sum(getattr(m, "direct_conv_calls", 0) for m in self.layers),
                 "native_fia_calls": getattr(metadata, "native_fia_calls", 0),
+                "layout_calls": sum(getattr(m, "layout_calls", 0) for m in self.layers),
             }
 
         before = counts()
         terminal = self.incremental_gdn and step == self.steps - 1
-        if self.incremental_gdn and step == 0:
+        compact = self.compact_conv and not prefill
+        if (compact or self.dynamic_beam) and step == 0:
             self._parent_rows = torch.arange(
                 self.input_widths[0], device=self.device, dtype=torch.long
             )
-        elif terminal:
+        elif terminal and not compact:
             history = self._states[step - 1][0][0]
             # A parent's window can feed multiple children. Size the writable
             # scratch for this stage, never for the previous stage's parents.
@@ -135,15 +156,18 @@ class Qwen35Graphs(AscendGraphManager):
             )
         try:
             if not prefill and self.incremental_gdn:
-                for layer in self.layers:
+                for index, layer in enumerate(self.layers):
                     layer.delta_step = step
-                    if terminal:
+                    if terminal and not compact:
                         layer.terminal_conv_scratch = self._terminal_conv_scratch
+                    if compact:
+                        layer.conv_prompt = self._states[_PREFILL][index][0]
             super()._capture(entry, metadata)
         finally:
             for layer in self.layers:
                 layer.delta_step = None
                 layer.terminal_conv_scratch = None
+                layer.conv_prompt = None
         if not entry.ready:
             raise RuntimeError("Qwen3.5 graph capture is incomplete")
         if prefill and entry.output.size(0) != self.prompt_len:
@@ -153,18 +177,39 @@ class Qwen35Graphs(AscendGraphManager):
         stage = "prefill" if prefill else f"decode{step}"
         stats = {key: value - before[key] for key, value in counts().items()}
         stats["gdn_layers"] = len(self.layers)
-        if not stats["native_fia_calls"] or not stats["native_conv_calls"]:
+        if not stats["native_fia_calls"]:
+            raise RuntimeError(f"Missing native Qwen3.5 operations in {stage}")
+        if compact:
+            if (
+                stats["direct_conv_calls"] < len(self.layers)
+                or stats["direct_conv_calls"] != stats["delta_calls"]
+                or stats["native_conv_calls"]
+                or stats["conv_scratch_calls"]
+            ):
+                raise RuntimeError("Incomplete Qwen3.5 direct convolution capture")
+        elif not stats["native_conv_calls"]:
             raise RuntimeError(f"Missing native Qwen3.5 operations in {stage}")
         outputs = tuple(layer.state for layer in self.layers)
-        if terminal:
+        if terminal and not compact:
             scratch = self._terminal_conv_scratch
             if scratch is None or stats["conv_scratch_calls"] != stats["native_conv_calls"]:
                 raise RuntimeError("Incomplete Qwen3.5 convolution scratch capture")
             stats.update(conv_scratch_bytes=scratch.nbytes, conv_scratch_layers=len(self.layers))
+        if terminal:
             if any(state is not None for state in outputs):
                 raise RuntimeError("Unexpected terminal Qwen3.5 state")
         elif any(state is None for state in outputs):
             raise RuntimeError("Missing captured recurrent state")
+        elif compact:
+            records = [state[0] for state in outputs]
+            if any(
+                t.shape != (self.width, 2 * layer.key_dim + layer.value_dim)
+                or not t.is_contiguous()
+                or t.untyped_storage().nbytes() != t.nbytes
+                for t, layer in zip(records, self.layers, strict=True)
+            ):
+                raise RuntimeError("Invalid compact Qwen3.5 convolution record")
+            stats["conv_record_bytes"] = sum(t.nbytes for t in records)
         if self.dynamic_beam and not prefill:
             width = self.input_widths[step]
             if entry.output.size(0) != width or entry.suffix_bank.beam_width != width:
@@ -188,6 +233,8 @@ class Qwen35Graphs(AscendGraphManager):
         self.runner.synchronize()
 
     def _capture_graphs(self):
+        # Submit cross-stream events before the side stream allocates
+        # intermediates. Later graph captures empty the non-graph cache.
         self.capture_stream = torch.npu.SyncLaunchStream(device=self.device)
         # Consecutive graphs read their predecessor's outputs. Reusing a
         # single allocator pool would permit writes over those live tensors.
@@ -271,7 +318,8 @@ class Qwen35Graphs(AscendGraphManager):
                 or parents.device != entry.ids.device
             ):
                 raise RuntimeError("Unexpected decode geometry or missing parents")
-            if self.incremental_gdn:
+            if self.compact_conv or self.dynamic_beam:
+                # Check once per step in place of the old per-layer history gather.
                 # D1 has one prompt parent. D2 has one D1 record per beam.
                 assert self._parent_rows is not None
                 rows = self._parent_rows[:1] if step == 0 else self._parent_rows

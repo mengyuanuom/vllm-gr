@@ -179,6 +179,36 @@ def test_native_causal_conv_and_history(prefill: bool) -> None:
     torch.testing.assert_close(updated.cpu(), history, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "rows,z_heads", [(128, 64), (129, 16), (10240, 16), (128, 32)]
+)
+def test_gated_norm_rounds_only_after_gating(rows: int, z_heads: int) -> None:
+    require_ascend_950()
+    from vllm.config import CompilationConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNormGated
+
+    from vllm_gr.platforms.npu.ops.gated_norm import gated_norm
+
+    config = SimpleNamespace(compilation_config=CompilationConfig(custom_ops=["none"]))
+    with set_current_vllm_config(config), torch.no_grad():
+        norm = RMSNormGated(128, eps=1e-6, norm_before_gate=True).to("npu", torch.bfloat16)
+        rng = torch.Generator().manual_seed(42)
+        x = torch.randn(rows, 16, 128, generator=rng).bfloat16().to("npu")
+        z = torch.randn(rows, z_heads, 128, generator=rng).bfloat16().to("npu")
+        z = z[:, -16:]
+        norm.weight.copy_(torch.randn(128, generator=rng))
+        x[0, 0] = 1
+        z[0, 0] = 0.5
+        norm.weight[0] = 0.75
+        expected = norm.forward_native(x, z)
+        with patch.object(norm, "forward_native", wraps=norm.forward_native) as native:
+            result = gated_norm(norm, x, z)
+        # Only the unsupported 32-head row stride should fall back to vLLM.
+        assert native.call_count == int(z_heads == 32)
+        assert result[0, 0, 0].item() == 0.2333984375
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+
 def test_dense_gdn_prefill_layer() -> None:
     require_npu()
     from vllm.config import CompilationConfig, set_current_vllm_config
@@ -216,7 +246,8 @@ def test_dense_gdn_prefill_layer() -> None:
     layer = SimpleNamespace(
         beam_enabled=True,
         parents=None,
-        graph_enabled=False,
+        delta_step=None,
+        direct_prefill=False,
         key_dim=width,
         value_dim=width,
         num_v_heads=heads,
