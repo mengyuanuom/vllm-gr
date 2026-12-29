@@ -216,6 +216,7 @@ def test_dense_gdn_prefill_layer() -> None:
     layer = SimpleNamespace(
         beam_enabled=True,
         parents=None,
+        graph_enabled=False,
         key_dim=width,
         value_dim=width,
         num_v_heads=heads,

@@ -23,12 +23,13 @@ from vllm_gr.sampling_params import BeamSearchParams
 gr = dict(
     beam_only=True, worker_decision=True, beam_batch_sizes=[1],
     beam_width=[4, 16, 8], candidate_width=[4, 4, 4], max_decode_steps=3,
-    constraint_mode="none", prefill_graph_enabled=False, beam_graph_enabled=False,
+    constraint_mode="none", prefill_graph_enabled=True, beam_graph_enabled=True,
 )
+gr["prefill_token_buckets"] = [10240]
 with GRLLM(
     model="/models/Qwen3.5-0.8B", gr=gr,
     dtype="bfloat16", mamba_cache_dtype="bfloat16", mamba_ssm_cache_dtype="bfloat16",
-    enforce_eager=True, enable_prefix_caching=False, enable_chunked_prefill=False,
+    enforce_eager=False, enable_prefix_caching=False, enable_chunked_prefill=False,
     max_num_seqs=1, max_model_len=10248, max_num_batched_tokens=10248,
     language_model_only=True, attention_config={"backend": "CUSTOM"},
     distributed_executor_backend="uni", block_size=128,
@@ -52,3 +53,20 @@ the ranking relative to the default path. Validate thresholds before switching.
 Set the request width to the maximum of the deployed schedule. The example
 feeds four rows to Decode 1 and sixteen to Decode 2, returning eight paths.
 Each of the four selected parents can produce four children.
+
+Graph mode requires a single exact TND prompt bucket, three generation stages
+and the configured beam and candidate widths at every stage. Include the optional begin token in the
+prompt length. Capture each Decode at its actual input width. Both fixed and
+dynamic schedules use native convolution. For incremental GDN, the second
+Decode gathers parent histories into a writable buffer sized for its children.
+The final selection requires no extra graph.
+For a schedule of 16, 32 and 256, only 16 and 32 count toward the Decode
+token budget. The prompt must also fit in the budget.
+
+Set `VLLM_GR_TEST_QWEN35_MODEL` to the local model directory. The expansion
+test in `tests/ascend/test_qwen35_expansion_npu.py` builds its own table to
+check each child against private CANN states for the 4, 16, 8 schedule.
+For `tests/ascend/test_qwen35_public_api.py`, also set
+`VLLM_GR_TEST_QWEN35_SID_DIR` to the directory containing `qwen-sid-map.json`
+and `qwen-sid-table.safetensors`. The graph case checks that a failure before or after
+second Decode replay leaves the next request's paths and scores unchanged.

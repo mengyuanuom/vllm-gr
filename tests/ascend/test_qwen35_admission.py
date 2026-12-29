@@ -29,7 +29,9 @@ def _native_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", AscendGRPlatform)
 
 
-def _dense_config(*, wrapper: bool = True) -> SimpleNamespace:
+def _dense_config(
+    *, wrapper: bool = True, graph: bool = False, width: int = 128, bucket: int = 10240
+) -> SimpleNamespace:
     text = SimpleNamespace(
         model_type="qwen3_5_text",
         hidden_size=1024,
@@ -83,6 +85,11 @@ def _dense_config(*, wrapper: bool = True) -> SimpleNamespace:
         model.hf_config = model.hf_text_config
         model.multimodal_config = None
         model.is_multimodal_model = False
+    if graph:
+        model.enforce_eager = False
+        model.max_model_len = bucket + 8
+        _graph_plan((width,) * 3, (width,) * 3, bucket).write_to_vllm_config(config)
+        return config
     GRConfig(
         beam_max_width=128, deployment=DeploymentOptions(beam_batch_sizes=(1,))
     ).write_to_vllm_config(config)
@@ -94,9 +101,16 @@ def _assert_rejected(config: SimpleNamespace, error: str = "Qwen3.5|hybrid Beam"
         validate_gr_execution_config(config)
 
 
-@pytest.mark.parametrize("wrapper", [True, False])  # type: ignore[misc]
-def test_dense_08b_admission(wrapper: bool) -> None:
-    config = _dense_config(wrapper=wrapper)
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "wrapper,graph",
+    [(True, None), (False, None), (True, (128, 10240)), (False, (128, 10240)), (True, (64, 1024))],
+)
+def test_dense_08b_admission(wrapper: bool, graph: tuple[int, int] | None) -> None:
+    if graph:
+        width, bucket = graph
+        config = _dense_config(wrapper=wrapper, graph=True, width=width, bucket=bucket)
+    else:
+        config = _dense_config(wrapper=wrapper)
     model = config.model_config
     assert not any(model_features(model.hf_config.model_type))
     validate_gr_execution_config(config)
@@ -107,6 +121,12 @@ def test_dense_08b_admission(wrapper: bool) -> None:
     assert limits.gdn_state_owner == "session"
     assert not limits.requires_fixed_prefill_widths and limits.requires_fp32_temperature
     assert (limits.local_kv_heads, limits.head_size) == (2, 256)
+    if graph:
+        platform.validate_gr_request(config, _request(bucket, width))
+        for invalid in (bucket - 1, bucket + 1):
+            with pytest.raises(GRDeviceRequestError, match=f"exactly {bucket}"):
+                platform.validate_gr_request(config, _request(invalid, width))
+        platform.validate_gr_request(config, _request(bucket, width))
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -305,8 +325,7 @@ def test_session_gdn_rechecks_published_limits(monkeypatch: pytest.MonkeyPatch) 
 @pytest.mark.parametrize("eager", [True, False])  # type: ignore[misc]
 @pytest.mark.parametrize("wrapper", [True, False])  # type: ignore[misc]
 def test_qwen35_uses_native_graph_defaults(eager: bool, wrapper: bool) -> None:
-    config = _dense_config(wrapper=wrapper)
-    config.model_config.enforce_eager = eager
+    config = _dense_config(wrapper=wrapper, graph=not eager)
     compilation = config.compilation_config = CompilationConfig()
     for _ in range(2):  # Reapplying explicit NONE must be idempotent.
         AscendPlatform.apply_config_platform_defaults(config)
@@ -502,3 +521,102 @@ def test_qwen35_eager_request(
     )
     request = SimpleNamespace(items=(object(),), beam_params=params)
     platform.validate_gr_request(config, request)
+
+
+def test_dense_08b_state_and_graph_budgets() -> None:
+    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
+
+    config = _dense_config(graph=True)
+    gr = GRConfig.from_vllm_config(config)
+    runner = SimpleNamespace(vllm_config=config, model=SimpleNamespace(delta_decode=None))
+    execution = AscendBeamExecution(runner, gr, {})
+    # Six GQA layers, two Decode slots and 18 BF16 convolution/SSM histories.
+    kv = 6 * 2 * 2 * 2 * 256 * 2
+    state = 18 * (3 * 6144 + 16 * 128 * 128) * 2
+    assert execution.suffix_memory_bytes() == 2 * 128 * (kv + state)
+    runner.model.delta_decode = object()
+    # Each prompt matrix is shared. K, the FP32 update and decay are per parent.
+    record = 16 * 128 * 128 * 2 + 128 * (2048 * 2 + (2048 + 16) * 4)
+    history = (18 + 1) * 128 * 3 * 6144 * 2
+    assert execution.suffix_memory_bytes() == 2 * 128 * kv + 18 * record + history
+    runner.graph_manager = SimpleNamespace(owns_gdn_state=True, input_widths=(16, 32))
+    assert execution.suffix_memory_bytes() == 32 * kv
+
+
+def _graph_plan(
+    widths: tuple[int, ...], candidates: tuple[int, ...], bucket: int = 128
+) -> GRConfig:
+    return GRConfig(
+        beam_graph_enabled=True,
+        beam_max_decode_steps=3,
+        deployment=DeploymentOptions(
+            beam_batch_sizes=(1,),
+            beam_width=widths,
+            candidate_width=candidates,
+            prefill_graph_enabled=True,
+            prefill_token_buckets=(bucket,),
+        ),
+    )
+
+
+def _request(length: int = 10240, width: int = 128) -> SimpleNamespace:
+    from vllm_gr.entrypoints.beam_search.input_processor import _prepare_prompt
+
+    req = SimpleNamespace(prompt_token_ids=[1] * (length - 1), prompt_embeds=None)
+    _prepare_prompt(req, 2)
+    return SimpleNamespace(
+        items=(SimpleNamespace(request=req),),
+        beam_params=SimpleNamespace(
+            beam_width=width,
+            temperature=1.0,
+            dynamic_beam_widths=(width,) * 3,
+            per_parent_beam_widths=(width,) * 3,
+            candidate_width=width,
+            max_tokens=3,
+        ),
+    )
+
+
+def test_qwen35_graph_scheduler_budget() -> None:
+    platform = AscendGRPlatform()
+    config = _dense_config(graph=True)
+    config.scheduler_config.max_num_scheduled_tokens = 10239
+    with pytest.raises(ValueError, match="max_num_scheduled_tokens"):
+        platform.check_and_update_gr_config(config)
+    config.scheduler_config.max_num_scheduled_tokens = 10240
+    platform.check_and_update_gr_config(config)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "key,value,error",
+    [
+        ("max_tokens", 2, "generation stages"),
+        ("beam_width", 64, "captured Beam schedule"),
+        ("per_parent_beam_widths", (128, 64, 64), "captured Beam schedule"),
+        ("dynamic_beam_widths", (128, 64, 128), "captured Beam schedule"),
+    ],
+)
+def test_qwen35_rejects_uncaptured_request(key: str, value: object, error: str) -> None:
+    request = _request()
+    setattr(request.beam_params, key, value)
+    with pytest.raises(GRDeviceRequestError, match=error):
+        AscendGRPlatform().validate_gr_request(_dense_config(graph=True), request)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "key,value,error",
+    [
+        ("beam_batch_sizes", (1, 2), "beam_batch_sizes"),
+        ("prefill_token_buckets", (128, 10240), "exact TND"),
+        ("prefill_kv_bound", 10240, "exact TND"),
+        ("npu_bsnd_capture_specs", "10240:1", "exact TND"),
+        ("prefill_graph_enabled", False, "both Prefill and Beam"),
+    ],
+)
+def test_qwen35_rejects_unsupported_graph_plan(key: str, value: object, error: str) -> None:
+    config = _dense_config(graph=True)
+    gr = GRConfig.from_vllm_config(config)
+    deployment = replace(gr.deployment, **{key: value})
+    replace(gr, deployment=deployment).write_to_vllm_config(config)
+    with pytest.raises(ValueError, match=error):
+        AscendGRPlatform().check_and_update_gr_config(config)

@@ -197,9 +197,9 @@ class AscendBeamExecution:
             return 0
         rows = min(rows, self.gr_config.beam_max_width)
         graph = getattr(self.runner, "graph_manager", None)
-        if getattr(graph, "owns_gdn_state", False):
+        if graph is not None and getattr(graph, "owns_gdn_state", False):
             # Graph allocation already includes live GDN and KV. Only reorder scratch remains.
-            return rows * kv * model.dtype.itemsize
+            return max(graph.input_widths) * kv * model.dtype.itemsize
         keys = hf.linear_num_key_heads * hf.linear_key_head_dim
         values = hf.linear_num_value_heads * hf.linear_value_head_dim
         conv = (hf.linear_conv_kernel_dim - 1) * (2 * keys + values)
@@ -630,7 +630,11 @@ class AscendBeamExecution:
 
     def _release_after_fence(self):
         if self._clear_gdn is not None:
-            self._clear_gdn()
+            graph = getattr(self.runner, "graph_manager", None)
+            if graph is not None and getattr(graph, "owns_gdn_state", False):
+                graph.reset_session()
+            else:
+                self._clear_gdn()
         self._terminal_source = None
         for rid in self.request_ids:
             self.runner.requests.pop(rid, None)

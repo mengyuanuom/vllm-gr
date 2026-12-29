@@ -84,6 +84,8 @@ class AscendGDN(QwenGatedDeltaNetAttention):
     """Reuse upstream projections and parameter loaders with session-owned state."""
 
     beam_enabled = False
+    graph_enabled = False
+    terminal_conv_scratch: torch.Tensor | None = None
     delta_step: int | None = None
     delta_decode: Callable[..., tuple[torch.Tensor, GDNDelta]] | None = None
     state: tuple[torch.Tensor, torch.Tensor | GDNDelta] | None = None
@@ -106,16 +108,32 @@ class AscendGDN(QwenGatedDeltaNetAttention):
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias.float())
         beta = b.float().sigmoid().to(x.dtype)
         prefill = self.parents is None
+        scratch = getattr(self, "terminal_conv_scratch", None)
         if prefill:
             conv = x.new_zeros((1, 3, conv_dim))
         else:
             if self.state is None:
                 raise RuntimeError("GDN decode requires a live prompt state")
-            # Gather a private convolution history for every selected child.
-            conv = self.state[0].index_select(0, self.parents)
+            # D1 keeps one history per parent. D2 writes private child rows
+            # into the same terminal buffer across layers on this stream.
+            if scratch is None:
+                conv = self.state[0].index_select(0, self.parents)
+            else:
+                if (
+                    not self.graph_enabled
+                    or self.delta_step != MAX_DELTA_DECODE_STEPS - 1
+                    or scratch.shape != (n, 3, conv_dim)
+                ):
+                    raise RuntimeError("Invalid terminal Qwen3.5 convolution scratch")
+                torch.index_select(self.state[0], 0, self.parents, out=scratch)
+                conv = scratch
             prior = self.state[1]
         weight = self.conv1d.weight.reshape(conv_dim, 4).t().contiguous()
         y, conv = four_tap(mixed, weight, conv, prefill=prefill, own_history=True)
+        if scratch is not None:
+            if conv is not scratch:
+                raise RuntimeError("Qwen3.5 convolution did not use its scratch")
+            self.conv_scratch_calls = getattr(self, "conv_scratch_calls", 0) + 1
         self.native_conv_calls = getattr(self, "native_conv_calls", 0) + 1
         import torch_npu
 
@@ -137,7 +155,7 @@ class AscendGDN(QwenGatedDeltaNetAttention):
             self.delta_calls = getattr(self, "delta_calls", 0) + 1
         else:
             o, state = gdn_decode(q, k, v, g, beta, prior, self.parents)
-        self.state = (conv, state)
+        self.state = None if scratch is not None else (conv, state)
         self.parents = None
         f = self.norm.forward_native(o, z.view_as(o))
         return self.out_proj(f.reshape(n, -1))[0]
@@ -170,6 +188,7 @@ class AscendQwen35ForCausalLM(Qwen3_5ForCausalLM):
             if layer.gqa_interleaved_layout:
                 raise NotImplementedError("Qwen3.5 Beam requires flat GDN projections")
             layer.beam_enabled = True
+            layer.graph_enabled = not vllm_config.model_config.enforce_eager
             layer.delta_decode = self.delta_decode
 
     def load_weights(self, weights):
@@ -182,7 +201,8 @@ class AscendQwen35ForCausalLM(Qwen3_5ForCausalLM):
         parents = parent_indices.reshape(-1).long()
         for layer in self.gdn_layers:
             layer.parents = parents
-            layer.delta_step = step if incremental else None
+            if not layer.graph_enabled:
+                layer.delta_step = step if incremental else None
 
     def clear_gdn_state(self):
         for layer in self.gdn_layers:

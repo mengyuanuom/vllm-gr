@@ -21,7 +21,13 @@ from .input_batch import (
 )
 from .kv_cache import PagedKVCache
 from .qwen35.attention import GQA_HEAD_DIM
-from .qwen35.config import is_qwen35_hybrid, require_operator_bindings, validate_state_dtypes
+from .qwen35.config import (
+    graph_input_widths,
+    graph_widths,
+    is_qwen35_hybrid,
+    require_operator_bindings,
+    validate_state_dtypes,
+)
 from .soc import supports_qwen35_dense
 
 if TYPE_CHECKING:
@@ -209,6 +215,10 @@ class AscendModelRunner:
         options = resolve_options(self.vllm_config, model=self.get_model())
         model = self.vllm_config.model_config
         batch, rows = beam_capacity(gr, self.vllm_config.scheduler_config)
+        hybrid_graph = not model.enforce_eager and is_qwen35_hybrid(self.vllm_config)
+        if hybrid_graph:
+            # Only physical inputs need logits. BeamAdvanceWorkspace still holds all winners.
+            rows = max(graph_input_widths(graph_widths(gr), rows))
         table = runtime_constraint_table(gr)
         versioned_table = None
         if table is not None and table.enabled:
@@ -251,7 +261,12 @@ class AscendModelRunner:
         if not model.enforce_eager:
             from .acl_graph import AscendGraphManager
 
-            self.graph_manager = AscendGraphManager(self, gr, options)
+            if hybrid_graph:
+                from .qwen35.graph import Qwen35Graphs
+
+                self.graph_manager = Qwen35Graphs(self, gr, options)
+            else:
+                self.graph_manager = AscendGraphManager(self, gr, options)
         initialize_gr_attention(self)
 
     def capture_startup_graphs(self):

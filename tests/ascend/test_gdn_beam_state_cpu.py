@@ -63,7 +63,9 @@ def test_hybrid_memory_uses_text_geometry_and_one_prompt() -> None:
 
     # Graph reservation already includes graph-owned GDN and suffix tensors.
     gr.beam_max_decode_steps = 3
-    execution.runner.graph_manager = SimpleNamespace(owns_gdn_state=True, reset_session=Mock())
+    execution.runner.graph_manager = SimpleNamespace(
+        owns_gdn_state=True, input_widths=(128, 128), reset_session=Mock()
+    )
     assert execution.suffix_memory_bytes() == 128 * kv
     execution.runner.graph_manager = None
 

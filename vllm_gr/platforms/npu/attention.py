@@ -49,6 +49,7 @@ class BeamDecodeMetadata(AttentionMetadata):
     beam_slots: torch.Tensor | None = None
     # Single-prompt FIA consumes a host length to slice the paged KV prefix.
     fixed_prefix: int | None = None
+    kv_cache_profiling: bool = False
 
 
 def create_causal_mask(device: torch.device) -> torch.Tensor:

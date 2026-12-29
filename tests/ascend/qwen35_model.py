@@ -6,6 +6,8 @@ import json
 import math
 import os
 import random
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -94,3 +96,39 @@ def model_options(
         max_model_len=PROMPT_TOKENS + 8,
         max_num_batched_tokens=PROMPT_TOKENS + 8,
     )
+
+
+def run_isolated(file: str, *args: str) -> None:
+    # Keep the uni worker in the subprocess so it sees the test-only overrides.
+    subprocess.run(
+        [sys.executable, "-m", f"tests.ascend.{Path(file).stem}", *args],
+        cwd=Path(__file__).resolve().parents[2],
+        env={**os.environ, "VLLM_ENABLE_V1_MULTIPROCESSING": "0"},
+        check=True,
+    )
+
+
+def check_dispatch(before: dict[str, Any], after: dict[str, Any], *, graph: bool) -> None:
+    if graph:
+        assert after["mode"] == "acl_graph" and after["any_graph_captured"]
+        assert after["next_step"] == -1
+        assert after["replays"]["decode"] - before["replays"]["decode"] == 2
+        assert after["incremental_gdn"]
+        assert after["misses"] == after["fallbacks"] == 0
+        assert after["replays"]["TND"] - before["replays"]["TND"] == 1
+        assert after["step_replays"] == [count + 1 for count in before["step_replays"]]
+        assert len(after["step_replays"]) == 2
+        for stage in ("decode0", "decode1"):
+            calls = after["capture_stats"][stage]
+            native = calls["native_conv_calls"]
+            assert native > 0
+            assert calls["delta_calls"] == native
+            assert calls["conv_scratch_calls"] == (native if stage == "decode1" else 0)
+        return
+
+    assert after["mode"] == "eager" and not after["any_graph_captured"]
+    start, end = before["eager_gdn_stats"], after["eager_gdn_stats"]
+    layers = end["gdn_layers"]
+    assert layers == start["gdn_layers"] > 0
+    assert end["native_conv_calls"] - start["native_conv_calls"] == 3 * layers
+    assert end["delta_calls"] - start["delta_calls"] == 2 * layers

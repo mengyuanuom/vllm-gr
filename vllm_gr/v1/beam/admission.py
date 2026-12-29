@@ -199,6 +199,27 @@ def validate_session_gdn_request(config: Any, gr: GRConfig, request: BeamBatchRe
         raise GRDeviceRequestError("Session GDN supports one prompt per request")
     params = request.beam_params
     widths = params.dynamic_beam_widths or (params.beam_width,) * params.max_tokens
+    if not config.model_config.enforce_eager:
+        # The frontend has already appended any SID begin token.
+        plan = gr.deployment
+        buckets = plan.prefill_token_buckets
+        assert buckets and len(buckets) == 1
+        tokens = request.items[0].request.prompt_token_ids
+        if tokens is None or len(tokens) != buckets[0]:
+            raise GRDeviceRequestError(f"Beam graph requires exactly {buckets[0]} prompt tokens")
+        if params.max_tokens != gr.beam_max_decode_steps:
+            raise GRDeviceRequestError("Beam graph requires three generation stages")
+        expected = plan.beam_width or (gr.beam_max_width,) * params.max_tokens
+        candidates = params.per_parent_beam_widths
+        if candidates is None:
+            scalar = params.candidate_width
+            candidates = widths if scalar is None else (scalar,) * params.max_tokens
+        if (
+            params.beam_width != gr.beam_max_width
+            or widths != expected
+            or candidates != (plan.candidate_width or expected)
+        ):
+            raise GRDeviceRequestError("Request differs from the captured Beam schedule")
     if params.beam_width != gr.beam_max_width:
         raise GRDeviceRequestError("Session GDN requires the deployed Beam width")
     if gr.beam_max_decode_steps == 1 and (

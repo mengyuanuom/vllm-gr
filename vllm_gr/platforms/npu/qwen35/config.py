@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm_gr.config import GRConfig
+from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
 from vllm_gr.models.beam_model_spec import BeamModelSpec, FullAttentionLayerSpec, GDNLayerSpec
 
 # The terminal step consumes the first transition without producing a new state.
@@ -97,8 +98,28 @@ def validate_runtime(config: VllmConfig, device_type: str, worker_cls: str) -> N
         raise ValueError("Qwen3.5 Beam requires enable_prefix_caching=False")
 
 
+def graph_widths(gr: GRConfig) -> tuple[int, ...]:
+    """Return the retained widths, including the final output count."""
+    widths = getattr(gr.deployment, "beam_width", None)
+    if widths is not None:
+        if len(widths) != gr.beam_max_decode_steps:
+            raise ValueError("Qwen3.5 graphs require one width for every generation stage")
+        return widths
+    width = gr.beam_max_width
+    assert width is not None
+    return (width,) * gr.beam_max_decode_steps
+
+
+def graph_input_widths(widths: tuple[int, ...], budget: int) -> tuple[int, ...]:
+    """The last selection returns paths without a subsequent model invocation."""
+    inputs = widths[:-1]
+    if any(width > budget for width in inputs):
+        raise ValueError("Qwen3.5 Decode input exceeds max_num_batched_tokens")
+    return inputs
+
+
 def validate_deployment(config, gr: GRConfig) -> None:
-    """Validate the supported single-request eager execution plan."""
+    """Admit one complete prompt and the exact graph plan used by the hybrid decoder."""
     plan = gr.deployment
     if 1 not in plan.beam_batch_sizes:
         raise ValueError("Qwen3.5 Beam requires 1 in gr.beam_batch_sizes")
@@ -106,5 +127,27 @@ def validate_deployment(config, gr: GRConfig) -> None:
         raise ValueError("Qwen3.5 Beam on Ascend requires gr.worker_decision=True or unset")
     if gr.user_kv.enabled:
         raise ValueError("Qwen3.5 Beam does not support gr.user_kv")
-    if not config.model_config.enforce_eager:
-        raise ValueError("Qwen3.5 on Ascend requires enforce_eager=True")
+    if config.model_config.enforce_eager:
+        return
+    if not (gr.beam_graph_active and plan.prefill_graph_enabled):
+        raise ValueError("Qwen3.5 requires both Prefill and Beam graphs or enforce_eager=True")
+    if plan.beam_batch_sizes != (1,):
+        raise ValueError("Qwen3.5 graphs require gr.beam_batch_sizes=[1]")
+    buckets = plan.prefill_token_buckets or ()
+    if len(buckets) != 1 or plan.prefill_kv_bound is not None or plan.npu_bsnd_capture_specs:
+        raise ValueError("Qwen3.5 graphs require one exact TND gr.prefill_token_buckets entry")
+    steps = gr.beam_max_decode_steps
+    if steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS:
+        raise ValueError("Qwen3.5 graphs require three generation stages")
+    budget = config.scheduler_config.max_num_batched_tokens
+    inputs = graph_input_widths(graph_widths(gr), budget)
+    if any(w not in inputs for w in gr.beam_graph_widths or ()):
+        raise ValueError("Qwen3.5 graph widths must match the scheduled Decode inputs")
+    if buckets[0] > budget:
+        raise ValueError("Qwen3.5 graph shape exceeds max_num_batched_tokens")
+    # Qwen3.5 admits only whole prompts, without prefix caching or chunking.
+    scheduled = getattr(config.scheduler_config, "max_num_scheduled_tokens", None)
+    if scheduled is not None and buckets[0] > scheduled:
+        raise ValueError("Qwen3.5 Prefill bucket exceeds max_num_scheduled_tokens")
+    if buckets[0] + steps > config.model_config.max_model_len:
+        raise ValueError("Qwen3.5 graph prompt plus generation exceeds max_model_len")

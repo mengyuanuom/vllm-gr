@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Check every child of a 4 -> 16 -> 8 Qwen3.5-0.8B execution against private CANN states."""
+"""Check every child of a 4 -> 16 -> 8 Qwen3.5-0.8B graph against private CANN states."""
 
 from __future__ import annotations
 
 import os
 import random
-import subprocess
 import sys
 from itertools import product
 from pathlib import Path
@@ -97,7 +96,7 @@ def _check_layer(trace: dict[int, dict[str, Any]], owners: list[int]) -> None:
         torch.testing.assert_close(row["output"].cpu(), expected.cpu(), rtol=0, atol=0)
 
 
-def _run(directory: Path) -> dict[str, Any]:
+def _run(directory: Path, graph: bool) -> dict[str, Any]:
     from vllm_gr import GRLLM
     from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
     from vllm_gr.platforms.npu.qwen35 import model as decoder
@@ -105,7 +104,7 @@ def _run(directory: Path) -> dict[str, Any]:
 
     directory.mkdir(parents=True, exist_ok=True)
     model = os.environ[qwen.MODEL]
-    options = qwen.model_options(_WIDTHS, _TOP_K, _compile_table(model, directory), graph=False)
+    options = qwen.model_options(_WIDTHS, _TOP_K, _compile_table(model, directory), graph=graph)
     traces: dict[int, dict[int, dict[str, Any]]] = {}
     paths: dict[int, list[list[int]]] = {}
     decode = AscendBeamExecution._decode
@@ -122,6 +121,8 @@ def _run(directory: Path) -> dict[str, Any]:
         stage = layer.delta_step
         if stage is None:
             return forward(layer, hidden_states)
+        # The last call for each stage is the capture after warmup. Clone on
+        # device inside the graph so replay updates the observed tensors too.
         row: dict[str, Any] = {}
         traces.setdefault(id(layer), {})[stage] = row
         if stage == 0:
@@ -166,11 +167,9 @@ def _run(directory: Path) -> dict[str, Any]:
                 [{"prompt_token_ids": prompt}], params, output_mode="full", use_tqdm=False
             )
             (after,) = llm.collective_rpc("get_gr_beam_graph_runtime_stats")
-            assert after["mode"] == "eager" and not after["any_graph_captured"]
-            calls = (
-                after["eager_gdn_stats"]["delta_calls"] - before["eager_gdn_stats"]["delta_calls"]
-            )
-            assert calls == 36
+            qwen.check_dispatch(before, after, graph=graph)
+            if not graph:
+                assert after["eager_gdn_stats"]["gdn_layers"] == 18
             assert len(out.sequences) == 8 and len(traces) == 18
             owners = _parents(paths)
             for index, trace in enumerate(traces.values()):
@@ -184,24 +183,20 @@ def _run(directory: Path) -> dict[str, Any]:
                     prefixes=paths[1],
                     owners=owners,
                     layers=len(traces),
-                    delta_calls=calls,
+                    step_replays=after.get("step_replays"),
                     matched_children=len(owners) * len(traces),
                 )
             )
     return dict(tokens=PROMPT_TOKENS, widths=_WIDTHS, top_k=_TOP_K, atol=0, rtol=0, checks=reports)
 
 
-def test_qwen35_expanded_children(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["eager", "graph"])  # type: ignore[misc]
+def test_qwen35_expanded_children(tmp_path: Path, mode: str) -> None:
     qwen.require_model(video=False)
-    subprocess.run(
-        [sys.executable, "-m", "tests.ascend.test_qwen35_expansion_npu", str(tmp_path)],
-        cwd=Path(__file__).resolve().parents[2],
-        env={**os.environ, "VLLM_ENABLE_V1_MULTIPROCESSING": "0"},
-        check=True,
-    )
+    qwen.run_isolated(__file__, str(tmp_path), mode)
 
 
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Run expansion checks without -O")
-    _run(Path(sys.argv[1]).resolve())
+    _run(Path(sys.argv[1]).resolve(), graph=len(sys.argv) < 3 or sys.argv[2] == "graph")

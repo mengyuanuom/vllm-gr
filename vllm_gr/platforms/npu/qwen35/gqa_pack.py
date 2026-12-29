@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .attention import can_pack_gqa_cache
+
 
 @triton.jit
 def _pack_gqa_kv(
@@ -64,7 +66,7 @@ def _pack_gqa_kv(
             tl.store(out_v + dst + step * token_size, v)
 
 
-def pack_gqa_kv(cache, table, suffix, key, value, length, step):
+def pack_gqa_kv(cache, table, suffix, key, value, length, step, *, profiling=False):
     """Use the aligned 128-beam layout only. Other layouts keep the Torch path."""
     token_size = 2 * 256
     if (
@@ -76,7 +78,7 @@ def pack_gqa_kv(cache, table, suffix, key, value, length, step):
         or cache.shape[0] != 2
         or cache.shape[2:] != (128, 2, 256)
         or (length + 128 * 2) * token_size > torch.iinfo(torch.int32).max
-        or cache.numel() // 2 > torch.iinfo(torch.int32).max
+        or not can_pack_gqa_cache(cache, profiling=profiling)
         or not cache.is_contiguous()
         or table.ndim != 2
         or table.shape[0] != 1

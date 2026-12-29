@@ -407,6 +407,40 @@ def test_session_gdn_checks_sid_capacity_before_registration():
 
 
 @pytest.mark.l1
+def test_session_gdn_checks_graph_plan_before_registration():
+    from vllm_gr.config.models import DeploymentOptions
+
+    scheduler = _hybrid_scheduler(moe=False, device="npu", max_steps=3, num_blocks=16)
+    config = scheduler.vllm_config
+    config.model_config.enforce_eager = False
+    GRConfig(
+        beam_max_decode_steps=3,
+        beam_graph_enabled=True,
+        deployment=DeploymentOptions(
+            beam_batch_sizes=(1,),
+            beam_width=(4, 4, 4),
+            candidate_width=(4, 4, 4),
+            prefill_token_buckets=(128,),
+        ),
+    ).write_to_vllm_config(config)
+    request = make_batch_request(prompt_token_ids=[1] * 128)
+    update = msgspec.structs.replace
+    widths = update(request.beam_params, dynamic_beam_widths=(4, 2, 4))
+    candidates = update(request.beam_params, per_parent_beam_widths=(4, 2, 2))
+    for invalid, reason in (
+        (make_batch_request(prompt_token_ids=[1] * 127), "exactly 128"),
+        (make_batch_request(2, prompt_token_ids=[1] * 128), "generation stages"),
+        (update(request, beam_params=widths), "captured Beam schedule"),
+        (update(request, beam_params=candidates), "captured Beam schedule"),
+    ):
+        with pytest.raises(GRAdmissionError, match=reason):
+            add_gr_session(scheduler, invalid)
+        assert not scheduler._gr_v1_sessions
+        assert not getattr(scheduler, "_gr_v1_request_sessions", {})
+    assert add_gr_session(scheduler, request).request is request
+
+
+@pytest.mark.l1
 @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
 def test_hybrid_prefill_rejects_unsupported_requests_before_registration(moe: bool):
     scheduler = _hybrid_scheduler(moe=moe)

@@ -8,6 +8,12 @@ GQA_HEAD_DIM = 256
 DECODE_MODE = "fia"
 
 
+def can_pack_gqa_cache(cache: torch.Tensor, *, profiling: bool) -> bool:
+    # Scratch pages cannot predict the final K/V offsets. Reserve the gather
+    # and concatenation buffers until the persistent cache size is known.
+    return not profiling and cache.numel() // 2 <= torch.iinfo(torch.int32).max
+
+
 def full_attention(layer, query, key, value, kv_cache, metadata, scale):
     from ..attention import BeamDecodeMetadata
 
@@ -40,6 +46,7 @@ def full_attention(layer, query, key, value, kv_cache, metadata, scale):
         num_key_value_heads=key.shape[1],
         softmax_scale=scale,
     )[0]
+    metadata.native_fia_calls = getattr(metadata, "native_fia_calls", 0) + 1
     return result
 
 
@@ -69,7 +76,16 @@ def beam_decode(query, key, value, cache, metadata, name, scale):
     if key.device.type == "npu":
         from .gqa_pack import pack_gqa_kv
 
-        all_kv = pack_gqa_kv(cache, metadata.block_table, suffix, key, value, length, step)
+        all_kv = pack_gqa_kv(
+            cache,
+            metadata.block_table,
+            suffix,
+            key,
+            value,
+            length,
+            step,
+            profiling=metadata.kv_cache_profiling,
+        )
     if all_kv is None:
         blocks = metadata.block_table[0, :pages].long()
         # The block table and the KV data change on each replay. Only the mask is static.
@@ -107,4 +123,5 @@ def beam_decode(query, key, value, cache, metadata, name, scale):
         atten_mask=mask,
         sparse_mode=1,
     )
+    metadata.native_fia_calls = getattr(metadata, "native_fia_calls", 0) + 1
     return result.squeeze(0)
